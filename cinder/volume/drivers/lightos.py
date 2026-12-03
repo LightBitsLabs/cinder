@@ -17,6 +17,7 @@
 import http.client as httpstatus
 import json
 import random
+import threading
 import time
 from typing import Dict
 from urllib.parse import urlparse
@@ -91,7 +92,19 @@ lightos_opts = [
         'lightos_api_service_snapshots_max_calls',
         default=5,
         help='The maximum number of calls to the LightOS'
-        ' when creating snapshots. The default is 5 calls.')
+        ' when creating snapshots. The default is 5 calls.'),
+    cfg.StrOpt('lightos_icm_user',
+               default=None,
+               help='User to log in with when lightos_api_address is an'
+                    ' Intelligent Cluster Management (ICM) service that'
+                    ' fronts several LightOS clusters. When set, the driver'
+                    ' logs in with this user and lightos_icm_password, and'
+                    ' logs in again when the token expires; lightos_jwt is'
+                    ' then not used. Use an ICM service user.'),
+    cfg.StrOpt('lightos_icm_password',
+               default=None,
+               secret=True,
+               help='Password of lightos_icm_user.')
 ]
 
 CONF = cfg.CONF
@@ -140,6 +153,14 @@ class LightOSConnection(object):
         # a single API call must have been answered in this time if the API
         # service/network were up
         self.api_timeout = self.conf.lightos_api_service_timeout
+        # True when the API endpoint is an ICM service that fronts several
+        # LightOS clusters. Each cluster is its own NVMe subsystem, so the
+        # connection details are then read per volume and subsystemNQN and
+        # targets stay empty.
+        self.icm = False
+        # token of the last ICM login, used when lightos_icm_user is set
+        self._icm_token = None
+        self._icm_login_lock = threading.Lock()
 
     def _init_api_servers(self) -> Dict[int, Dict]:
         # And verify that port is in range
@@ -172,6 +193,15 @@ class LightOSConnection(object):
 
             'get_cluster': ('GET',
                             '/api/v2/cluster', {}),
+
+            # ICM only: the identity of the service, and where a host
+            # connects to reach a volume
+            'get_service_info': ('GET',
+                                 '/api/v2/icm', {}),
+
+            'get_volume_connection': ('GET',
+                                      '/api/v2/volumes/%s/connection' %
+                                      kwargs.get("volume_uuid"), {}),
 
             # node operations
             'get_node': ('GET',
@@ -340,17 +370,80 @@ class LightOSConnection(object):
                   req.body,
                   timeout)
 
+    def _icm_login_enabled(self):
+        return bool(self.conf.lightos_icm_user)
+
+    def _auth_token(self):
+        """Return the token to authenticate API calls with, if any."""
+        if not self._icm_login_enabled():
+            return self.conf.lightos_jwt
+        if not self._icm_token:
+            self.icm_login()
+        return self._icm_token
+
+    def icm_login(self, stale_token=None):
+        """Log in to ICM and keep the token for the next API calls.
+
+        stale_token is the token a call was just refused with: when another
+        thread has already replaced it there is nothing to do.
+        """
+        with self._icm_login_lock:
+            if stale_token is not None and self._icm_token != stale_token:
+                return
+            self._icm_token = None
+            for server in self.apiservers:
+                url = "https://%s/api/v2/icmlogin" % self._format_endpoint(
+                    server['api_address'], server['api_port'])
+                try:
+                    resp = requests.post(
+                        url,
+                        auth=(self.conf.lightos_icm_user,
+                              self.conf.lightos_icm_password),
+                        timeout=self.api_timeout,
+                        verify=self.conf.driver_ssl_cert_verify)
+                except Exception:
+                    LOG.exception("ICM login: no response from '%s'", url)
+                    continue
+                if resp.status_code in (httpstatus.UNAUTHORIZED,
+                                        httpstatus.FORBIDDEN):
+                    msg = ('LIGHTOS: ICM refused the login of user %s,'
+                           ' code: %s' % (self.conf.lightos_icm_user,
+                                          resp.status_code))
+                    raise exception.InvalidAuthKey(message=_(msg))
+                try:
+                    token = resp.json().get('idToken')
+                except (ValueError, AttributeError):
+                    token = None
+                if resp.status_code == httpstatus.OK and token:
+                    self._icm_token = token
+                    LOG.info("Logged in to ICM at %s as user %s",
+                             url, self.conf.lightos_icm_user)
+                    return
+                LOG.warning("ICM login at %s failed with code %s",
+                            url, resp.status_code)
+        raise exception.VolumeDriverException(
+            message="Could not log in to ICM at any API server")
+
     def send_cmd(self, cmd, timeout, **kwargs):
         """Send command to any LightOS REST API server."""
         start_idx = self._cur_api_server_idx
         stop = time.time() + timeout
+        logged_in_again = False
+        retry_delay = 1
         while time.time() <= stop:
             server = self.apiservers[self._cur_api_server_idx]
             host = server['api_address']
             port = server['api_port']
 
+            token = self._auth_token()
             (success, status_code, data) = self.__send_cmd(
-                cmd, host, port, self.api_timeout, **kwargs)
+                cmd, host, port, self.api_timeout, token, **kwargs)
+            if (success and status_code == httpstatus.UNAUTHORIZED and
+                    self._icm_login_enabled() and not logged_in_again):
+                # the ICM token expired: log in again and repeat the call
+                logged_in_again = True
+                self.icm_login(stale_token=token)
+                continue
             if success:
                 return (status_code, data)
             # go on to the next API server wrapping around as needed
@@ -361,6 +454,10 @@ class LightOSConnection(object):
             if (self._cur_api_server_idx ==
                     start_idx and len(self.apiservers) > 1):
                 break
+            if len(self.apiservers) == 1:
+                # the only API server did not answer: do not spin on it
+                time.sleep(min(retry_delay, max(stop - time.time(), 0)))
+                retry_delay = min(retry_delay * 2, 8)
 
         raise exception.VolumeDriverException(
             message="Could not get a response from any API server")
@@ -370,7 +467,7 @@ class LightOSConnection(object):
         template = "[%s]:%s" if ip_requires_bracketing else "%s:%s"
         return template % (ip, port)
 
-    def __send_cmd(self, cmd, host, port, timeout, **kwargs):
+    def __send_cmd(self, cmd, host, port, timeout, token, **kwargs):
         """Send command to LightOS REST API server.
 
         Returns: (success = True/False, data)
@@ -397,10 +494,9 @@ class LightOSConnection(object):
                     req.headers.update({'Content-Type': 'application/json'})
                 if kwargs.get("etag"):
                     req.headers.update({'If-Match': kwargs['etag']})
-                if self.conf.lightos_jwt:
+                if token:
                     req.headers.update(
-                        {'Authorization':
-                         'Bearer %s' % self.conf.lightos_jwt})
+                        {'Authorization': 'Bearer %s' % token})
                 prepped = req.prepare()
                 self.pretty_print_req(prepped, timeout)
                 response = session.send(
@@ -1161,7 +1257,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
     def check_for_setup_error(self):
         subsysnqn = self.cluster.subsystemNQN
-        if not subsysnqn:
+        # behind ICM the subsystem is read per volume, at attach
+        if not subsysnqn and not self.cluster.icm:
             msg = ('LIGHTOS: Cinder driver requires the'
                    ' LightOS cluster subsysnqn')
             raise exception.VolumeBackendAPIException(message=msg)
@@ -1222,7 +1319,27 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             status_code, nodes_info)
         raise exception.VolumeBackendAPIException(message=_(msg))
 
+    def _api_is_icm(self):
+        """Tell whether the API endpoint is an ICM service.
+
+        ICM identifies itself at /api/v2/icm; a LightOS cluster does not
+        serve that path.
+        """
+        status_code, info = self.cluster.send_cmd(
+            cmd='get_service_info', timeout=self.logical_op_timeout)
+        if status_code == httpstatus.UNAUTHORIZED:
+            msg = f'LIGHTOS: failed to connect to cluster. code: {status_code}'
+            raise exception.InvalidAuthKey(message=_(msg))
+        return (status_code == httpstatus.OK and isinstance(info, dict) and
+                info.get('service') == 'icm')
+
     def do_setup(self, context):
+
+        self.cluster.icm = self._api_is_icm()
+        if self.cluster.icm:
+            LOG.info("The LightOS API endpoint is an ICM service: connection"
+                     " details are read from it for each volume")
+            return
 
         self.get_cluster_info()
         nodes_info = self.wait_for_lightos_cluster()
@@ -1346,7 +1463,40 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         return self._stats
 
+    def _get_icm_connection_properties(self, project_name, volume):
+        """Connection details of a volume behind ICM.
+
+        ICM names the NVMe subsystem and the discovery endpoints of the
+        cluster that holds the volume. They differ from one volume to
+        another, so nothing of the answer is kept.
+        """
+        lightos_uuid = self._get_lightos_uuid(project_name, volume)
+        status_code, conn = self.cluster.send_cmd(
+            cmd='get_volume_connection', timeout=self.logical_op_timeout,
+            volume_uuid=lightos_uuid)
+        if (status_code != httpstatus.OK or not isinstance(conn, dict) or
+                not conn.get('subsystemNqn') or
+                not conn.get('discoveryEndpoints')):
+            msg = ('LIGHTOS: could not get the connection details of volume'
+                   ' %s from ICM, code: %s' % (lightos_uuid, status_code))
+            raise exception.VolumeBackendAPIException(message=_(msg))
+
+        lightos_targets = {}
+        for endpoint in conn['discoveryEndpoints']:
+            ep = urlparse('//' + endpoint)
+            lightos_targets[ep.hostname] = {
+                'target_portal': ep.hostname,
+                'target_port': ep.port or 8009,
+                'transport_type': 'tcp'}
+
+        return {'lightos_nodes': lightos_targets,
+                'uuid': lightos_uuid,
+                'subsysnqn': conn['subsystemNqn']}
+
     def _get_connection_properties(self, project_name, volume):
+        if self.cluster.icm:
+            return self._get_icm_connection_properties(project_name, volume)
+
         lightos_targets = {}
         for target in self.cluster.targets.values():
             properties = dict()
