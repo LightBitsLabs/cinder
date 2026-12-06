@@ -194,10 +194,11 @@ class LightOSConnection(object):
             'get_cluster': ('GET',
                             '/api/v2/cluster', {}),
 
-            # ICM only: the identity of the service, and where a host
-            # connects to reach a volume
-            'get_service_info': ('GET',
-                                 '/api/v2/icm', {}),
+            # served by a cluster and by ICM: what the API endpoint is
+            'get_version': ('GET',
+                            '/api/v2/version', {}),
+
+            # ICM only: where a host connects to reach a volume
 
             'get_volume_connection': ('GET',
                                       '/api/v2/volumes/%s/connection' %
@@ -1322,16 +1323,22 @@ class LightOSVolumeDriver(driver.VolumeDriver):
     def _api_is_icm(self):
         """Tell whether the API endpoint is an ICM service.
 
-        ICM identifies itself at /api/v2/icm; a LightOS cluster does not
-        serve that path.
+        Both a LightOS cluster and ICM answer GET /api/v2/version. ICM names
+        itself in serviceType; a cluster names itself a cluster or, before
+        it had the field, leaves it out.
         """
         status_code, info = self.cluster.send_cmd(
-            cmd='get_service_info', timeout=self.logical_op_timeout)
+            cmd='get_version', timeout=self.logical_op_timeout)
         if status_code == httpstatus.UNAUTHORIZED:
             msg = f'LIGHTOS: failed to connect to cluster. code: {status_code}'
             raise exception.InvalidAuthKey(message=_(msg))
-        return (status_code == httpstatus.OK and isinstance(info, dict) and
-                info.get('service') == 'icm')
+        if status_code == httpstatus.OK and isinstance(info, dict):
+            return str(info.get('serviceType', '')).upper() == 'ICM'
+        # No answer to read: an ICM that is overloaded or starting must not
+        # be taken for a cluster. Failing setup has the volume manager retry.
+        msg = ('LIGHTOS: could not tell whether the API endpoint is a cluster'
+               ' or an ICM service, code: %s' % status_code)
+        raise exception.VolumeBackendAPIException(message=_(msg))
 
     def do_setup(self, context):
 

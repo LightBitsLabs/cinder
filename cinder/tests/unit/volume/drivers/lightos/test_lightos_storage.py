@@ -65,10 +65,12 @@ FAKE_LIGHTOS_CLUSTER_INFO: Dict[str, str] = {
     "f4a89ce0-9fc2-4900-bfa3-00ad27995e7b"
 }
 
-FAKE_ICM_SERVICE_INFO: Dict = {
-    'service': 'icm',
-    'instanceUuid': 'c0ffee00-1111-4222-8333-444455556666',
-    'capabilities': ['volumeFederation'],
+FAKE_LIGHTOS_VERSION: Dict = {'apiVersion': 'v2.0'}
+
+FAKE_ICM_VERSION: Dict = {
+    'apiVersion': 'v2.0',
+    'serviceType': 'ICM',
+    'softwareVersion': '1.1',
 }
 
 FAKE_ICM_CONNECTION: Dict = {
@@ -333,9 +335,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
 
         # define a default send_cmd override to return default values.
         def send_cmd_default_mock(cmd, timeout, **kwargs):
-            if cmd == "get_service_info":
-                # a LightOS cluster does not serve the ICM identity path
-                return (httpstatus.NOT_FOUND, None)
+            if cmd == "get_version":
+                return (httpstatus.OK, FAKE_LIGHTOS_VERSION)
             if cmd == "get_nodes":
                 return (httpstatus.OK, FAKE_LIGHTOS_CLUSTER_NODES)
             if cmd == "get_node":
@@ -415,8 +416,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         """Verify lightos_client fail with bad auth."""
 
         def side_effect(cmd, timeout):
-            if cmd == "get_service_info":
-                return (httpstatus.NOT_FOUND, None)
+            if cmd == "get_version":
+                return (httpstatus.OK, FAKE_LIGHTOS_VERSION)
             if cmd == "get_cluster_info":
                 return (httpstatus.UNAUTHORIZED, None)
             else:
@@ -428,7 +429,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
 
     def test_setup_should_fail_if_the_identity_call_is_unauthorized(self):
         def side_effect(cmd, timeout):
-            if cmd == "get_service_info":
+            if cmd == "get_version":
                 return (httpstatus.UNAUTHORIZED, None)
             raise RuntimeError()
 
@@ -447,8 +448,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
             connections = {}
 
         def send_cmd_mock(cmd, timeout, **kwargs):
-            if cmd == "get_service_info":
-                return (httpstatus.OK, FAKE_ICM_SERVICE_INFO)
+            if cmd == "get_version":
+                return (httpstatus.OK, FAKE_ICM_VERSION)
             if cmd in ("get_cluster_info", "get_nodes", "get_node"):
                 raise RuntimeError(
                     f"'{cmd}' must not be called when the API is ICM")
@@ -473,6 +474,32 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self.driver.check_for_setup_error()
 
     def test_setup_is_not_icm_for_a_cluster(self):
+        self.driver.do_setup(None)
+        self.assertFalse(self.driver.cluster.icm)
+
+    def test_setup_fails_when_the_api_does_not_say_what_it_is(self):
+        """An ICM that answers an error must not be taken for a cluster."""
+        cluster_send_cmd = self.driver.cluster.send_cmd
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            if cmd == "get_version":
+                return (httpstatus.SERVICE_UNAVAILABLE, None)
+            return cluster_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.do_setup, None)
+
+    def test_setup_is_not_icm_for_a_cluster_that_names_itself(self):
+        cluster_send_cmd = self.driver.cluster.send_cmd
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            if cmd == "get_version":
+                return (httpstatus.OK, {'apiVersion': 'v2.0',
+                                        'serviceType': 'LightbitsCluster'})
+            return cluster_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
         self.driver.do_setup(None)
         self.assertFalse(self.driver.cluster.icm)
 
@@ -1853,7 +1880,7 @@ class LightOSConnectionICMLoginTest(test.TestCase):
             tokens_used.append(token)
             if token == 'tok1':
                 return (True, httpstatus.UNAUTHORIZED, None)
-            return (True, httpstatus.OK, {'service': 'icm'})
+            return (True, httpstatus.OK, FAKE_ICM_VERSION)
 
         self.conn._LightOSConnection__send_cmd = fake_send
         with mock.patch.object(
@@ -1861,7 +1888,7 @@ class LightOSConnectionICMLoginTest(test.TestCase):
                 side_effect=[
                     self._response(httpstatus.OK, {'idToken': 'tok1'}),
                     self._response(httpstatus.OK, {'idToken': 'tok2'})]):
-            status, data = self.conn.send_cmd('get_service_info', 10)
+            status, data = self.conn.send_cmd('get_version', 10)
         self.assertEqual(httpstatus.OK, status)
         self.assertEqual(['tok1', 'tok2'], tokens_used)
 
@@ -1874,7 +1901,7 @@ class LightOSConnectionICMLoginTest(test.TestCase):
                 lightos.requests, 'post',
                 return_value=self._response(httpstatus.OK,
                                             {'idToken': 'tok'})) as post:
-            status, _data = self.conn.send_cmd('get_service_info', 10)
+            status, _data = self.conn.send_cmd('get_version', 10)
         self.assertEqual(httpstatus.UNAUTHORIZED, status)
         self.assertEqual(2, post.call_count)
 
@@ -1888,6 +1915,6 @@ class LightOSConnectionICMLoginTest(test.TestCase):
             return answers.pop(0)
 
         self.conn._LightOSConnection__send_cmd = fake_send
-        status, _data = self.conn.send_cmd('get_service_info', 60)
+        status, _data = self.conn.send_cmd('get_version', 60)
         self.assertEqual(httpstatus.OK, status)
         self.assertEqual(2, mock_sleep.call_count)
