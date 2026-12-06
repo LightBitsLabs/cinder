@@ -44,6 +44,7 @@ LOG = logging.getLogger(__name__)
 ENABLE_TRACE = True
 LIGHTOS_DEFAULT_PROJECT_NAME = "default"
 LIGHTOS_QOS_POLICY_SPEC = "lightos:qos_policy"
+LIGHTOS_QOS_POLICY_NAME_SPEC = "lightos:qos_policy_name"
 
 lightos_opts = [
     cfg.ListOpt('lightos_api_address',
@@ -264,8 +265,6 @@ class LightOSConnection(object):
                                           kwargs.get("volume_uuid")),
                                       {
                                           'UUID': kwargs.get('volume_uuid'),
-                                          'qosPolicyUUID': kwargs.get(
-                                              'qos_policy'),
                                       }),
 
             # snapshots operations
@@ -317,9 +316,14 @@ class LightOSConnection(object):
                                          kwargs.get("snapshot_name")),
                                      {})
         }
-        if kwargs.get("qos_policy", None) is not None:
-            lightos_commands['create_volume'][2]['qosPolicyUUID'] = \
-                str(kwargs.get("qos_policy"))
+        # the API takes the policy by UUID or by name, never both
+        for qos_cmd in ('create_volume', 'set_volume_qos_policy'):
+            if kwargs.get("qos_policy_name"):
+                lightos_commands[qos_cmd][2]['qosPolicyName'] = \
+                    str(kwargs.get("qos_policy_name"))
+            elif kwargs.get("qos_policy") is not None:
+                lightos_commands[qos_cmd][2]['qosPolicyUUID'] = \
+                    str(kwargs.get("qos_policy"))
         if cmd not in lightos_commands:
             raise exception.UnknownCmd(cmd=cmd)
         else:
@@ -865,7 +869,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         if not volume.volume_type:
             return (default_compression, num_replicas,
-                    LIGHTOS_DEFAULT_PROJECT_NAME)
+                    LIGHTOS_DEFAULT_PROJECT_NAME, None, None)
 
         specs = getattr(volume.volume_type, 'extra_specs', {})
         type_compression = specs.get('compression', default_compression)
@@ -873,10 +877,33 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                                              default_compression)
         num_replicas = str(specs.get('lightos:num_replicas', num_replicas))
         qos_policy = specs.get(LIGHTOS_QOS_POLICY_SPEC, None)
+        qos_policy_name = specs.get(LIGHTOS_QOS_POLICY_NAME_SPEC, None)
+        self._check_qos_policy(qos_policy, qos_policy_name)
         project_name = specs.get(
             'lightos:project_name',
             LIGHTOS_DEFAULT_PROJECT_NAME)
-        return (compression, num_replicas, project_name, qos_policy)
+        return (compression, num_replicas, project_name, qos_policy,
+                qos_policy_name)
+
+    def _check_qos_policy(self, qos_policy, qos_policy_name):
+        """Reject a QoS policy the API endpoint cannot apply.
+
+        A policy UUID belongs to one cluster. Behind ICM the volume may be
+        placed on any cluster, so there the policy is given by name, and a
+        policy of that name must exist on every cluster.
+        """
+        if qos_policy and qos_policy_name:
+            msg = _('LIGHTOS: a volume type sets either %(uuid)s or'
+                    ' %(name)s, not both') % dict(
+                        uuid=LIGHTOS_QOS_POLICY_SPEC,
+                        name=LIGHTOS_QOS_POLICY_NAME_SPEC)
+            raise exception.InvalidInput(reason=msg)
+        if qos_policy and self.cluster.icm:
+            msg = _('LIGHTOS: behind ICM a QoS policy is given by name, in'
+                    ' %(name)s: the UUID in %(uuid)s exists on one cluster'
+                    ' only') % dict(name=LIGHTOS_QOS_POLICY_NAME_SPEC,
+                                    uuid=LIGHTOS_QOS_POLICY_SPEC)
+            raise exception.InvalidInput(reason=msg)
 
     def _create_new_lightos_volume(self,
                                    os_volume,
@@ -884,7 +911,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                                    lightos_name,
                                    src_snapshot_lightos_name=None):
         """Create a new LightOS volume for this openstack volume."""
-        (compression, num_replicas, _, qos_policy) = \
+        (compression, num_replicas, _, qos_policy, qos_policy_name) = \
             self._get_volume_specs(os_volume)
         vol_ipAcl = ['ALLOW_NONE'] if self.use_ip_acl() else ['ALLOW_ANY']
         return self.cluster.send_cmd(
@@ -898,7 +925,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             src_snapshot_name=src_snapshot_lightos_name,
             acl=['ALLOW_NONE'],
             ip_acl=vol_ipAcl,
-            qos_policy=qos_policy)
+            qos_policy=qos_policy,
+            qos_policy_name=qos_policy_name)
 
     def _get_lightos_uuid(self, project_name, volume):
         """Return the LightOS UUID of a volume, by name if not recorded."""
@@ -1006,6 +1034,9 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             "Did not succeed creating LightOS volume with UUID %(uuid)s"
             " status_code %(code)s last state %(state)s" %
             dict(uuid=lightos_uuid, code=status_code, state=vol_state))
+        if (status_code not in (httpstatus.OK, httpstatus.CREATED) and
+                isinstance(resp, dict) and resp.get('message')):
+            msg += ' reason: %s' % resp['message']
         msg = _(msg)
         raise exception.VolumeBackendAPIException(message=msg)
 
@@ -1175,18 +1206,21 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         return {key: values for key, values in (specs or {}).items()
                 if values[0] != values[1]}
 
-    def _set_lightos_qos_policy(self, project_name, lightos_uuid, qos_policy):
+    def _set_lightos_qos_policy(self, project_name, lightos_uuid,
+                                qos_policy=None, qos_policy_name=None):
         status_code, resp = self.cluster.send_cmd(
             cmd='set_volume_qos_policy',
             project_name=project_name,
             timeout=self.logical_op_timeout,
             volume_uuid=lightos_uuid,
-            qos_policy=qos_policy)
+            qos_policy=qos_policy,
+            qos_policy_name=qos_policy_name)
         if status_code != httpstatus.OK:
             msg = ('Failed to set QoS policy %(policy)s on LightOS volume'
                    ' %(uuid)s project %(project)s status %(code)s'
                    ' response %(resp)s' % dict(
-                       policy=qos_policy, uuid=lightos_uuid,
+                       policy=qos_policy_name or qos_policy,
+                       uuid=lightos_uuid,
                        project=project_name, code=status_code, resp=resp))
             raise exception.VolumeBackendAPIException(message=msg)
 
@@ -1197,7 +1231,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             msg = ('LightOS volume %(uuid)s project %(project)s is %(state)s'
                    ' after setting QoS policy %(policy)s' % dict(
                        uuid=lightos_uuid, project=project_name, state=state,
-                       policy=qos_policy))
+                       policy=qos_policy_name or qos_policy))
             raise exception.VolumeBackendAPIException(message=msg)
 
     def retype(self, context, volume, new_type, diff, host):
@@ -1226,7 +1260,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         # Specs are compared textually: one that is semantically unchanged
         # but spelled differently (an explicit default project vs none)
         # falls back to migration. Safe, at worst slower.
-        placement_specs = sorted(set(changed) - {LIGHTOS_QOS_POLICY_SPEC})
+        qos_specs = {LIGHTOS_QOS_POLICY_SPEC, LIGHTOS_QOS_POLICY_NAME_SPEC}
+        placement_specs = sorted(set(changed) - qos_specs)
         if placement_specs:
             LOG.debug("LIGHTOS falling back to standard retype of volume"
                       " %s: an in-place retype is available only when the"
@@ -1234,8 +1269,13 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                       volume.id, placement_specs)
             return False
 
-        qos_policy = changed[LIGHTOS_QOS_POLICY_SPEC][1]
-        if not qos_policy:
+        # A type moving from one spec to the other changes both: the one it
+        # drops reads None here, the one it sets carries the new policy.
+        new_specs = (new_type or {}).get('extra_specs') or {}
+        qos_policy = new_specs.get(LIGHTOS_QOS_POLICY_SPEC)
+        qos_policy_name = new_specs.get(LIGHTOS_QOS_POLICY_NAME_SPEC)
+        self._check_qos_policy(qos_policy, qos_policy_name)
+        if not (qos_policy or qos_policy_name):
             # The volume would have to fall back to its project's default
             # policy, which the volume update API does not express.
             LOG.debug("LIGHTOS cannot drop the QoS policy of volume %s in"
@@ -1244,9 +1284,11 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         project_name = self._get_lightos_project_name(volume)
         lightos_uuid = self._get_lightos_uuid(project_name, volume)
-        self._set_lightos_qos_policy(project_name, lightos_uuid, qos_policy)
+        self._set_lightos_qos_policy(project_name, lightos_uuid,
+                                     qos_policy=qos_policy,
+                                     qos_policy_name=qos_policy_name)
         LOG.info("LIGHTOS set QoS policy %s on volume %s project %s",
-                 qos_policy, volume.id, project_name)
+                 qos_policy_name or qos_policy, volume.id, project_name)
 
         return True
 
@@ -2101,6 +2143,17 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             _(
                 "Specifies the Lightbits volume QoS policy UUID to use for \
                 the LightOS volume."),
+            "string",
+            default=None)
+        self._set_property(
+            properties,
+            LIGHTOS_QOS_POLICY_NAME_SPEC,
+            "Lightbits volume QoS policy name",
+            _(
+                "Specifies the Lightbits volume QoS policy by name. Use it \
+                in place of lightos:qos_policy when the API endpoint is an \
+                ICM service: a policy of this name must exist on every \
+                cluster."),
             "string",
             default=None)
 
