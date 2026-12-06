@@ -1,0 +1,13 @@
+---
+features:
+  - |
+    LightOS driver: ``lightos_api_address`` can now name an Intelligent
+    Cluster Management (ICM) service that fronts several Lightbits clusters.
+    The driver detects ICM at startup and reads the connection details of
+    each volume from it at attach. The new options ``lightos_icm_user`` and
+    ``lightos_icm_password`` log the driver in to ICM.
+  - |
+    LightOS driver: a volume type can name a QoS policy with the new
+    ``lightos:qos_policy_name`` property in place of the policy UUID in
+    ``lightos:qos_policy``. Behind ICM the name is the only form accepted,
+    and a policy of that name must exist on every cluster.

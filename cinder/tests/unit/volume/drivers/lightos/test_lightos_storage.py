@@ -65,6 +65,21 @@ FAKE_LIGHTOS_CLUSTER_INFO: Dict[str, str] = {
     "f4a89ce0-9fc2-4900-bfa3-00ad27995e7b"
 }
 
+FAKE_LIGHTOS_VERSION: Dict = {'apiVersion': 'v2.0'}
+
+FAKE_ICM_VERSION: Dict = {
+    'apiVersion': 'v2.0',
+    'serviceType': 'ICM',
+    'softwareVersion': '1.1',
+}
+
+FAKE_ICM_CONNECTION: Dict = {
+    'clusterId': '01a236c1-fe88-7253-9c83-f2d2450a6d0d',
+    'subsystemNqn': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:'
+                    'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    'discoveryEndpoints': ['10.20.0.1:8009', '10.20.0.2:8010'],
+}
+
 FAKE_CLIENT_HOSTNQN = "hostnqn1"
 FAKE_HOST_IPS = ['10.10.0.1']
 VOLUME_BACKEND_NAME = "lightos_backend"
@@ -185,6 +200,10 @@ class DBMock(object):
             volume["IPAcl"] = {'values': kwargs.get('ip_acl')}
         if kwargs.get("qos_policy", None):
             volume["qosPolicyUUID"] = kwargs["qos_policy"]
+            volume["qosPolicyName"] = None
+        if kwargs.get("qos_policy_name", None):
+            volume["qosPolicyName"] = kwargs["qos_policy_name"]
+            volume["qosPolicyUUID"] = None
         volume["ETag"] = get_vol_etag(volume)
         return httpstatus.OK, volume
 
@@ -320,6 +339,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
 
         # define a default send_cmd override to return default values.
         def send_cmd_default_mock(cmd, timeout, **kwargs):
+            if cmd == "get_version":
+                return (httpstatus.OK, FAKE_LIGHTOS_VERSION)
             if cmd == "get_nodes":
                 return (httpstatus.OK, FAKE_LIGHTOS_CLUSTER_NODES)
             if cmd == "get_node":
@@ -346,7 +367,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                     "acl": {'values': kwargs.get('acl')},
                     "IPAcl": ipacl,
                     "state": "Available",
-                    "qosPolicyUUID": kwargs.get("qos_policy", None)
+                    "qosPolicyUUID": kwargs.get("qos_policy", None),
+                    "qosPolicyName": kwargs.get("qos_policy_name", None)
                 }
                 volume["ETag"] = get_vol_etag(volume)
                 code, new_vol = self.db.create_volume(volume)
@@ -369,7 +391,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                 return self.db.update_volume_by_uuid(
                     kwargs["project_name"],
                     kwargs["volume_uuid"],
-                    qos_policy=kwargs.get("qos_policy", None))
+                    qos_policy=kwargs.get("qos_policy", None),
+                    qos_policy_name=kwargs.get("qos_policy_name", None))
             elif cmd == "create_snapshot":
                 snapshot = {
                     "project_name": kwargs.get("project_name", None),
@@ -399,6 +422,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         """Verify lightos_client fail with bad auth."""
 
         def side_effect(cmd, timeout):
+            if cmd == "get_version":
+                return (httpstatus.OK, FAKE_LIGHTOS_VERSION)
             if cmd == "get_cluster_info":
                 return (httpstatus.UNAUTHORIZED, None)
             else:
@@ -407,6 +432,174 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self.driver.cluster.send_cmd = side_effect
         self.assertRaises(exception.InvalidAuthKey,
                           self.driver.do_setup, None)
+
+    def test_setup_should_fail_if_the_identity_call_is_unauthorized(self):
+        def side_effect(cmd, timeout):
+            if cmd == "get_version":
+                return (httpstatus.UNAUTHORIZED, None)
+            raise RuntimeError()
+
+        self.driver.cluster.send_cmd = side_effect
+        self.assertRaises(exception.InvalidAuthKey,
+                          self.driver.do_setup, None)
+
+    def _behind_icm(self, connections=None, connection_status=httpstatus.OK):
+        """Make the fake API answer as an ICM service.
+
+        connections maps a LightOS volume UUID to the connection details ICM
+        gives for it; a volume that is not in it gets FAKE_ICM_CONNECTION.
+        """
+        cluster_send_cmd = self.driver.cluster.send_cmd
+        if connections is None:
+            connections = {}
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            if cmd == "get_version":
+                return (httpstatus.OK, FAKE_ICM_VERSION)
+            if cmd in ("get_cluster_info", "get_nodes", "get_node"):
+                raise RuntimeError(
+                    f"'{cmd}' must not be called when the API is ICM")
+            if cmd == "get_volume_connection":
+                if connection_status != httpstatus.OK:
+                    return (connection_status, None)
+                uuid_ = kwargs["volume_uuid"]
+                conn = dict(connections.get(uuid_, FAKE_ICM_CONNECTION))
+                conn["UUID"] = uuid_
+                return (httpstatus.OK, conn)
+            return cluster_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+
+    def test_setup_behind_icm(self):
+        self._behind_icm()
+        InitialConnectorMock.nqn = "hostnqn1"
+        InitialConnectorMock.found_discovery_client = True
+        self.driver.do_setup(None)
+        self.assertTrue(self.driver.cluster.icm)
+        # no single subsystem to check behind ICM
+        self.driver.check_for_setup_error()
+
+    def test_setup_is_not_icm_for_a_cluster(self):
+        self.driver.do_setup(None)
+        self.assertFalse(self.driver.cluster.icm)
+
+    def test_setup_fails_when_the_api_does_not_say_what_it_is(self):
+        """An ICM that answers an error must not be taken for a cluster."""
+        cluster_send_cmd = self.driver.cluster.send_cmd
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            if cmd == "get_version":
+                return (httpstatus.SERVICE_UNAVAILABLE, None)
+            return cluster_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.do_setup, None)
+
+    def test_setup_is_not_icm_for_a_cluster_that_names_itself(self):
+        cluster_send_cmd = self.driver.cluster.send_cmd
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            if cmd == "get_version":
+                return (httpstatus.OK, {'apiVersion': 'v2.0',
+                                        'serviceType': 'LightbitsCluster'})
+            return cluster_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        self.driver.do_setup(None)
+        self.assertFalse(self.driver.cluster.icm)
+
+    def test_initialize_connection_behind_icm(self):
+        InitialConnectorMock.nqn = "hostnqn1"
+        InitialConnectorMock.found_discovery_client = True
+        InitialConnectorMock.host_ips = FAKE_HOST_IPS
+        self._behind_icm()
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='my_vol_type')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.driver.create_volume(volume)
+        connection_props = \
+            self.driver.initialize_connection(volume,
+                                              get_connector_properties())
+        data = connection_props['data']
+        self.assertEqual('lightos', connection_props['driver_volume_type'])
+        self.assertEqual(FAKE_ICM_CONNECTION['subsystemNqn'],
+                         data['subsysnqn'])
+        self.assertEqual(
+            self.db.data['projects']['default']['volumes'][0]['UUID'],
+            data['uuid'])
+        self.assertEqual(
+            {'10.20.0.1': {'target_portal': '10.20.0.1',
+                           'target_port': 8009,
+                           'transport_type': 'tcp'},
+             '10.20.0.2': {'target_portal': '10.20.0.2',
+                           'target_port': 8010,
+                           'transport_type': 'tcp'}},
+            data['lightos_nodes'])
+        self.assertEqual(
+            self.db.data['projects']['default']['volumes'][0]['IPAcl'],
+            {'values': FAKE_HOST_IPS})
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_initialize_connection_behind_icm_follows_the_volume(self):
+        """Two volumes on two clusters connect to two subsystems."""
+        InitialConnectorMock.nqn = "hostnqn1"
+        InitialConnectorMock.found_discovery_client = True
+        InitialConnectorMock.host_ips = FAKE_HOST_IPS
+        connections = {}
+        self._behind_icm(connections)
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='my_vol_type')
+        volumes = [test_utils.create_volume(self.ctxt, size=4,
+                                            volume_type_id=vol_type.id)
+                   for _ in range(2)]
+        for volume in volumes:
+            self.driver.create_volume(volume)
+        lightos_vols = self.db.data['projects']['default']['volumes']
+        for i, lightos_vol in enumerate(lightos_vols):
+            connections[lightos_vol['UUID']] = {
+                'clusterId': 'cluster-%d' % i,
+                'subsystemNqn': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:%d' % i,
+                'discoveryEndpoints': ['10.30.%d.1:8009' % i]}
+
+        seen = {}
+        for volume in volumes:
+            data = self.driver.initialize_connection(
+                volume, get_connector_properties())['data']
+            seen[data['uuid']] = (data['subsysnqn'],
+                                  sorted(data['lightos_nodes']))
+        for i, lightos_vol in enumerate(lightos_vols):
+            self.assertEqual(
+                ('nqn.2014-08.org.nvmexpress:NVMf:uuid:%d' % i,
+                 ['10.30.%d.1' % i]),
+                seen[lightos_vol['UUID']])
+
+        for volume in volumes:
+            self.driver.delete_volume(volume)
+            db.volume_destroy(self.ctxt, volume.id)
+
+    def test_initialize_connection_behind_icm_without_details_fails(self):
+        InitialConnectorMock.nqn = "hostnqn1"
+        InitialConnectorMock.found_discovery_client = True
+        InitialConnectorMock.host_ips = FAKE_HOST_IPS
+        self._behind_icm(connection_status=httpstatus.SERVICE_UNAVAILABLE)
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='my_vol_type')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.driver.create_volume(volume)
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.initialize_connection, volume,
+                          get_connector_properties())
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
 
     def test_setup_should_succeed(self):
         """Test that lightos_client succeed."""
@@ -590,11 +783,11 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                            volume_type_id=vol_type2.id)
         volume3 = test_utils.create_volume(self.ctxt, size=4,
                                            volume_type_id=vol_type3.id)
-        compression, _, _, _ = self.driver._get_volume_specs(volume1)
+        compression, *_ = self.driver._get_volume_specs(volume1)
         self.assertTrue(compression == "True")
-        compression, _, _, _ = self.driver._get_volume_specs(volume2)
+        compression, *_ = self.driver._get_volume_specs(volume2)
         self.assertTrue(compression == "True")
-        compression, _, _, _ = self.driver._get_volume_specs(volume3)
+        compression, *_ = self.driver._get_volume_specs(volume3)
         self.assertTrue(compression == "False")
 
         db.volume_destroy(self.ctxt, volume1.id)
@@ -623,16 +816,32 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                            volume_type_id=vol_type2.id)
         volume3 = test_utils.create_volume(self.ctxt, size=4,
                                            volume_type_id=vol_type3.id)
-        compression, _, _, _ = self.driver._get_volume_specs(volume1)
+        compression, *_ = self.driver._get_volume_specs(volume1)
         self.assertTrue(compression == "False")
-        compression, _, _, _ = self.driver._get_volume_specs(volume2)
+        compression, *_ = self.driver._get_volume_specs(volume2)
         self.assertTrue(compression == "False")
-        compression, _, _, _ = self.driver._get_volume_specs(volume3)
+        compression, *_ = self.driver._get_volume_specs(volume3)
         self.assertTrue(compression == "True")
 
         db.volume_destroy(self.ctxt, volume1.id)
         db.volume_destroy(self.ctxt, volume2.id)
         db.volume_destroy(self.ctxt, volume3.id)
+
+    def test_extend_volume_fails_when_every_attempt_was_refused(self):
+        self.driver.do_setup(None)
+        self.driver.logical_op_timeout = 2
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='extend-refused')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.driver.create_volume(volume)
+        refused = exception.ExtendVolumeError(reason='size too large')
+        with mock.patch.object(self.driver, '_extend_volume',
+                               side_effect=refused):
+            self.assertRaises(exception.ExtendVolumeError,
+                              self.driver.extend_volume, volume, 300000)
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
 
     def test_extend_volume_should_fail_if_volume_does_not_exist(self):
         self.driver.do_setup(None)
@@ -1287,8 +1496,10 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
     GOLD_QOS = '11111111-1111-1111-1111-111111111111'
     SILVER_QOS = '22222222-2222-2222-2222-222222222222'
 
-    def _qos_retype_setup(self, new_specs, old_specs=None):
+    def _qos_retype_setup(self, new_specs, old_specs=None, icm=False):
         """Create a volume of one type and diff it against another."""
+        if icm:
+            self._behind_icm()
         self.driver.do_setup(None)
 
         old_type = test_utils.create_volume_type(
@@ -1462,6 +1673,135 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self.driver.delete_volume(volume)
         db.volume_destroy(self.ctxt, volume.id)
 
+    GOLD_QOS_NAME = 'gold-policy'
+    SILVER_QOS_NAME = 'silver-policy'
+
+    def test_qos_policy_is_sent_by_name_or_by_uuid(self):
+        """The API takes one of the two, so the other must be absent."""
+        for cmd in ('create_volume', 'set_volume_qos_policy'):
+            _, _, body = self.driver.cluster._generate_lightos_cmd(
+                cmd, project_name='default', volume_uuid='u',
+                qos_policy_name=self.GOLD_QOS_NAME)
+            self.assertEqual(self.GOLD_QOS_NAME, body['qosPolicyName'])
+            self.assertNotIn('qosPolicyUUID', body)
+
+            _, _, body = self.driver.cluster._generate_lightos_cmd(
+                cmd, project_name='default', volume_uuid='u',
+                qos_policy=self.GOLD_QOS)
+            self.assertEqual(self.GOLD_QOS, body['qosPolicyUUID'])
+            self.assertNotIn('qosPolicyName', body)
+
+    def test_create_volume_with_a_qos_policy_name(self):
+        volume, _new_type, _diff = self._qos_retype_setup(
+            {}, old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME})
+        lightos_volume = self._lightos_volume()
+        self.assertEqual(self.GOLD_QOS_NAME, lightos_volume['qosPolicyName'])
+        self.assertIsNone(lightos_volume['qosPolicyUUID'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_rejects_a_type_with_both_qos_specs(self):
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, name='both',
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS,
+                         'lightos:qos_policy_name': self.GOLD_QOS_NAME})
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.assertRaises(exception.InvalidInput,
+                          self.driver.create_volume, volume)
+        project = self.db.get_project('default')
+        self.assertEqual([], project['volumes'] if project else [])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_behind_icm_rejects_a_qos_policy_uuid(self):
+        """A UUID names a policy of one cluster; ICM may pick another."""
+        self._behind_icm()
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, name='by-uuid',
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS})
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.assertRaises(exception.InvalidInput,
+                          self.driver.create_volume, volume)
+        project = self.db.get_project('default')
+        self.assertEqual([], project['volumes'] if project else [])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_reports_why_the_api_refused_it(self):
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, name='no-policy',
+            extra_specs={'lightos:qos_policy_name': 'no-such-policy'})
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        reason = "policy with name 'no-such-policy' does not exist"
+        with mock.patch.object(
+                self.driver, '_create_new_lightos_volume',
+                return_value=(httpstatus.NOT_FOUND, {'message': reason})):
+            err = self.assertRaises(exception.VolumeBackendAPIException,
+                                    self.driver.create_volume, volume)
+        self.assertIn(reason, str(err))
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_behind_icm_with_a_qos_policy_name(self):
+        volume, _new_type, _diff = self._qos_retype_setup(
+            {}, old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
+            icm=True)
+        self.assertEqual(self.GOLD_QOS_NAME,
+                         self._lightos_volume()['qosPolicyName'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_retype_qos_policy_name_is_applied_in_place(self):
+        volume, new_type, diff = self._qos_retype_setup(
+            {'lightos:qos_policy_name': self.SILVER_QOS_NAME},
+            old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
+            icm=True)
+        before = self._lightos_volume()
+
+        self.assertIs(
+            True, self.driver.retype(self.ctxt, volume, new_type, diff, None))
+
+        after = self._lightos_volume()
+        self.assertEqual(before['UUID'], after['UUID'])
+        self.assertEqual(self.SILVER_QOS_NAME, after['qosPolicyName'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_retype_from_a_qos_policy_uuid_to_a_name(self):
+        """Both specs change; the policy to set is the one the type has."""
+        volume, new_type, diff = self._qos_retype_setup(
+            {'lightos:qos_policy_name': self.SILVER_QOS_NAME})
+
+        self.assertIs(
+            True, self.driver.retype(self.ctxt, volume, new_type, diff, None))
+
+        after = self._lightos_volume()
+        self.assertEqual(self.SILVER_QOS_NAME, after['qosPolicyName'])
+        self.assertIsNone(after['qosPolicyUUID'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_retype_behind_icm_rejects_a_qos_policy_uuid(self):
+        volume, new_type, diff = self._qos_retype_setup(
+            {'lightos:qos_policy': self.SILVER_QOS},
+            old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
+            icm=True)
+
+        self.assertRaises(exception.InvalidInput, self.driver.retype,
+                          self.ctxt, volume, new_type, diff, None)
+        self.assertEqual(self.GOLD_QOS_NAME,
+                         self._lightos_volume()['qosPolicyName'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
     def test_get_volume_stats(self):
         """Test that lightos_client succeed."""
         self.driver.do_setup(None)
@@ -1623,3 +1963,111 @@ class LightOSObfuscateCredentialTest(test.TestCase):
                                                    keep=keep)
             self.assertEqual('Bearer <redacted>', result)
             self.assertNotIn(secret, result)
+
+
+class LightOSConnectionICMLoginTest(test.TestCase):
+    """Login to ICM with a user and password, and login again on expiry."""
+
+    def setUp(self):
+        super(LightOSConnectionICMLoginTest, self).setUp()
+        configuration = mock.Mock(conf.Configuration)
+        configuration.lightos_api_address = ["10.10.10.71"]
+        configuration.lightos_api_port = 443
+        configuration.lightos_jwt = 'static-token'
+        configuration.lightos_icm_user = 'cinder_svc'
+        configuration.lightos_icm_password = 'secret'
+        configuration.lightos_api_service_timeout = 30
+        configuration.driver_ssl_cert_verify = False
+        self.configuration = configuration
+        self.conn = lightos.LightOSConnection(configuration)
+
+    @staticmethod
+    def _response(status_code, body=None):
+        resp = mock.Mock()
+        resp.status_code = status_code
+        resp.json.return_value = body if body is not None else {}
+        return resp
+
+    def test_static_token_is_used_without_an_icm_user(self):
+        self.configuration.lightos_icm_user = None
+        with mock.patch.object(lightos.requests, 'post') as post:
+            self.assertEqual('static-token', self.conn._auth_token())
+            post.assert_not_called()
+
+    def test_login_keeps_the_token(self):
+        with mock.patch.object(
+                lightos.requests, 'post',
+                return_value=self._response(httpstatus.OK,
+                                            {'idToken': 'tok1'})) as post:
+            self.assertEqual('tok1', self.conn._auth_token())
+            self.assertEqual('tok1', self.conn._auth_token())
+            post.assert_called_once()
+            args, kwargs = post.call_args
+            self.assertEqual('https://10.10.10.71:443/api/v2/icmlogin',
+                             args[0])
+            self.assertEqual(('cinder_svc', 'secret'), kwargs['auth'])
+
+    def test_refused_login_is_an_auth_error(self):
+        with mock.patch.object(
+                lightos.requests, 'post',
+                return_value=self._response(httpstatus.UNAUTHORIZED)):
+            self.assertRaises(exception.InvalidAuthKey, self.conn.icm_login)
+
+    def test_login_without_an_answer_fails(self):
+        with mock.patch.object(lightos.requests, 'post',
+                               side_effect=IOError('no route')):
+            self.assertRaises(exception.VolumeDriverException,
+                              self.conn.icm_login)
+
+    def test_stale_token_already_replaced_does_not_login_again(self):
+        self.conn._icm_token = 'tok2'
+        with mock.patch.object(lightos.requests, 'post') as post:
+            self.conn.icm_login(stale_token='tok1')
+            post.assert_not_called()
+        self.assertEqual('tok2', self.conn._icm_token)
+
+    def test_expired_token_logs_in_again_once(self):
+        tokens_used = []
+
+        def fake_send(cmd, host, port, timeout, token, **kwargs):
+            tokens_used.append(token)
+            if token == 'tok1':
+                return (True, httpstatus.UNAUTHORIZED, None)
+            return (True, httpstatus.OK, FAKE_ICM_VERSION)
+
+        self.conn._LightOSConnection__send_cmd = fake_send
+        with mock.patch.object(
+                lightos.requests, 'post',
+                side_effect=[
+                    self._response(httpstatus.OK, {'idToken': 'tok1'}),
+                    self._response(httpstatus.OK, {'idToken': 'tok2'})]):
+            status, data = self.conn.send_cmd('get_version', 10)
+        self.assertEqual(httpstatus.OK, status)
+        self.assertEqual(['tok1', 'tok2'], tokens_used)
+
+    def test_a_token_refused_twice_is_reported(self):
+        def fake_send(cmd, host, port, timeout, token, **kwargs):
+            return (True, httpstatus.UNAUTHORIZED, None)
+
+        self.conn._LightOSConnection__send_cmd = fake_send
+        with mock.patch.object(
+                lightos.requests, 'post',
+                return_value=self._response(httpstatus.OK,
+                                            {'idToken': 'tok'})) as post:
+            status, _data = self.conn.send_cmd('get_version', 10)
+        self.assertEqual(httpstatus.UNAUTHORIZED, status)
+        self.assertEqual(2, post.call_count)
+
+    @mock.patch.object(lightos.time, 'sleep')
+    def test_single_api_server_is_retried_with_a_pause(self, mock_sleep):
+        self.configuration.lightos_icm_user = None
+        answers = [(False, None, None), (False, None, None),
+                   (True, httpstatus.OK, {})]
+
+        def fake_send(cmd, host, port, timeout, token, **kwargs):
+            return answers.pop(0)
+
+        self.conn._LightOSConnection__send_cmd = fake_send
+        status, _data = self.conn.send_cmd('get_version', 60)
+        self.assertEqual(httpstatus.OK, status)
+        self.assertEqual(2, mock_sleep.call_count)
