@@ -1257,6 +1257,9 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                     'caught this in extend_volume() ... will retry: %s',
                     str(e))
                 time.sleep(1)
+        else:
+            raise exception.ExtendVolumeError(
+                reason='timed out after %s seconds' % self.logical_op_timeout)
 
     def _extend_volume(self, volume, size):
         lightos_volname = self._lightos_volname(volume)
