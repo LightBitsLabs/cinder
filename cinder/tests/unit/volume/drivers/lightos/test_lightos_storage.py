@@ -201,6 +201,10 @@ class DBMock(object):
             volume["IPAcl"] = {'values': kwargs.get('ip_acl')}
         if kwargs.get("qos_policy", None):
             volume["qosPolicyUUID"] = kwargs["qos_policy"]
+            volume["qosPolicyName"] = None
+        if kwargs.get("qos_policy_name", None):
+            volume["qosPolicyName"] = kwargs["qos_policy_name"]
+            volume["qosPolicyUUID"] = None
         volume["ETag"] = get_vol_etag(volume)
         return httpstatus.OK, volume
 
@@ -364,7 +368,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                     "acl": {'values': kwargs.get('acl')},
                     "IPAcl": ipacl,
                     "state": "Available",
-                    "qosPolicyUUID": kwargs.get("qos_policy", None)
+                    "qosPolicyUUID": kwargs.get("qos_policy", None),
+                    "qosPolicyName": kwargs.get("qos_policy_name", None)
                 }
                 volume["ETag"] = get_vol_etag(volume)
                 code, new_vol = self.db.create_volume(volume)
@@ -387,7 +392,8 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                 return self.db.update_volume_by_uuid(
                     kwargs["project_name"],
                     kwargs["volume_uuid"],
-                    qos_policy=kwargs.get("qos_policy", None))
+                    qos_policy=kwargs.get("qos_policy", None),
+                    qos_policy_name=kwargs.get("qos_policy_name", None))
             elif cmd == "create_snapshot":
                 snapshot = {
                     "project_name": kwargs.get("project_name", None),
@@ -999,11 +1005,11 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                            volume_type_id=vol_type2.id)
         volume3 = test_utils.create_volume(self.ctxt, size=4,
                                            volume_type_id=vol_type3.id)
-        compression, _, _, _ = self.driver._get_volume_specs(volume1)
+        compression, *_ = self.driver._get_volume_specs(volume1)
         self.assertTrue(compression == "True")
-        compression, _, _, _ = self.driver._get_volume_specs(volume2)
+        compression, *_ = self.driver._get_volume_specs(volume2)
         self.assertTrue(compression == "True")
-        compression, _, _, _ = self.driver._get_volume_specs(volume3)
+        compression, *_ = self.driver._get_volume_specs(volume3)
         self.assertTrue(compression == "False")
 
         db.volume_destroy(self.ctxt, volume1.id)
@@ -1032,11 +1038,11 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                            volume_type_id=vol_type2.id)
         volume3 = test_utils.create_volume(self.ctxt, size=4,
                                            volume_type_id=vol_type3.id)
-        compression, _, _, _ = self.driver._get_volume_specs(volume1)
+        compression, *_ = self.driver._get_volume_specs(volume1)
         self.assertTrue(compression == "False")
-        compression, _, _, _ = self.driver._get_volume_specs(volume2)
+        compression, *_ = self.driver._get_volume_specs(volume2)
         self.assertTrue(compression == "False")
-        compression, _, _, _ = self.driver._get_volume_specs(volume3)
+        compression, *_ = self.driver._get_volume_specs(volume3)
         self.assertTrue(compression == "True")
 
         db.volume_destroy(self.ctxt, volume1.id)
@@ -1696,8 +1702,10 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
     GOLD_QOS = '11111111-1111-1111-1111-111111111111'
     SILVER_QOS = '22222222-2222-2222-2222-222222222222'
 
-    def _qos_retype_setup(self, new_specs, old_specs=None):
+    def _qos_retype_setup(self, new_specs, old_specs=None, icm=False):
         """Create a volume of one type and diff it against another."""
+        if icm:
+            self._behind_icm()
         self.driver.do_setup(None)
 
         old_type = test_utils.create_volume_type(
@@ -1868,6 +1876,135 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                           self.ctxt, volume, new_type, diff, None)
 
         self.driver.cluster.send_cmd = cluster_send_cmd
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    GOLD_QOS_NAME = 'gold-policy'
+    SILVER_QOS_NAME = 'silver-policy'
+
+    def test_qos_policy_is_sent_by_name_or_by_uuid(self):
+        """The API takes one of the two, so the other must be absent."""
+        for cmd in ('create_volume', 'set_volume_qos_policy'):
+            _, _, body = self.driver.cluster._generate_lightos_cmd(
+                cmd, project_name='default', volume_uuid='u',
+                qos_policy_name=self.GOLD_QOS_NAME)
+            self.assertEqual(self.GOLD_QOS_NAME, body['qosPolicyName'])
+            self.assertNotIn('qosPolicyUUID', body)
+
+            _, _, body = self.driver.cluster._generate_lightos_cmd(
+                cmd, project_name='default', volume_uuid='u',
+                qos_policy=self.GOLD_QOS)
+            self.assertEqual(self.GOLD_QOS, body['qosPolicyUUID'])
+            self.assertNotIn('qosPolicyName', body)
+
+    def test_create_volume_with_a_qos_policy_name(self):
+        volume, _new_type, _diff = self._qos_retype_setup(
+            {}, old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME})
+        lightos_volume = self._lightos_volume()
+        self.assertEqual(self.GOLD_QOS_NAME, lightos_volume['qosPolicyName'])
+        self.assertIsNone(lightos_volume['qosPolicyUUID'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_rejects_a_type_with_both_qos_specs(self):
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, name='both',
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS,
+                         'lightos:qos_policy_name': self.GOLD_QOS_NAME})
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.assertRaises(exception.InvalidInput,
+                          self.driver.create_volume, volume)
+        project = self.db.get_project('default')
+        self.assertEqual([], project['volumes'] if project else [])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_behind_icm_rejects_a_qos_policy_uuid(self):
+        """A UUID names a policy of one cluster; ICM may pick another."""
+        self._behind_icm()
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, name='by-uuid',
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS})
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.assertRaises(exception.InvalidInput,
+                          self.driver.create_volume, volume)
+        project = self.db.get_project('default')
+        self.assertEqual([], project['volumes'] if project else [])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_reports_why_the_api_refused_it(self):
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, name='no-policy',
+            extra_specs={'lightos:qos_policy_name': 'no-such-policy'})
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        reason = "policy with name 'no-such-policy' does not exist"
+        with mock.patch.object(
+                self.driver, '_create_new_lightos_volume',
+                return_value=(httpstatus.NOT_FOUND, {'message': reason})):
+            err = self.assertRaises(exception.VolumeBackendAPIException,
+                                    self.driver.create_volume, volume)
+        self.assertIn(reason, str(err))
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_create_volume_behind_icm_with_a_qos_policy_name(self):
+        volume, _new_type, _diff = self._qos_retype_setup(
+            {}, old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
+            icm=True)
+        self.assertEqual(self.GOLD_QOS_NAME,
+                         self._lightos_volume()['qosPolicyName'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_retype_qos_policy_name_is_applied_in_place(self):
+        volume, new_type, diff = self._qos_retype_setup(
+            {'lightos:qos_policy_name': self.SILVER_QOS_NAME},
+            old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
+            icm=True)
+        before = self._lightos_volume()
+
+        self.assertIs(
+            True, self.driver.retype(self.ctxt, volume, new_type, diff, None))
+
+        after = self._lightos_volume()
+        self.assertEqual(before['UUID'], after['UUID'])
+        self.assertEqual(self.SILVER_QOS_NAME, after['qosPolicyName'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_retype_from_a_qos_policy_uuid_to_a_name(self):
+        """Both specs change; the policy to set is the one the type has."""
+        volume, new_type, diff = self._qos_retype_setup(
+            {'lightos:qos_policy_name': self.SILVER_QOS_NAME})
+
+        self.assertIs(
+            True, self.driver.retype(self.ctxt, volume, new_type, diff, None))
+
+        after = self._lightos_volume()
+        self.assertEqual(self.SILVER_QOS_NAME, after['qosPolicyName'])
+        self.assertIsNone(after['qosPolicyUUID'])
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_retype_behind_icm_rejects_a_qos_policy_uuid(self):
+        volume, new_type, diff = self._qos_retype_setup(
+            {'lightos:qos_policy': self.SILVER_QOS},
+            old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
+            icm=True)
+
+        self.assertRaises(exception.InvalidInput, self.driver.retype,
+                          self.ctxt, volume, new_type, diff, None)
+        self.assertEqual(self.GOLD_QOS_NAME,
+                         self._lightos_volume()['qosPolicyName'])
+
         self.driver.delete_volume(volume)
         db.volume_destroy(self.ctxt, volume.id)
 
