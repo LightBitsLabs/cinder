@@ -827,6 +827,22 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         db.volume_destroy(self.ctxt, volume2.id)
         db.volume_destroy(self.ctxt, volume3.id)
 
+    def test_extend_volume_fails_when_every_attempt_was_refused(self):
+        self.driver.do_setup(None)
+        self.driver.logical_op_timeout = 2
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='extend-refused')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.driver.create_volume(volume)
+        refused = exception.ExtendVolumeError(reason='size too large')
+        with mock.patch.object(self.driver, '_extend_volume',
+                               side_effect=refused):
+            self.assertRaises(exception.ExtendVolumeError,
+                              self.driver.extend_volume, volume, 300000)
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
     def test_extend_volume_should_fail_if_volume_does_not_exist(self):
         self.driver.do_setup(None)
 
