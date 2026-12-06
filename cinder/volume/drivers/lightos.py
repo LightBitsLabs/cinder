@@ -906,6 +906,34 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         return self._create_volume(volume,
                                    src_snapshot_lightos_name=snapshotname)
 
+    def _lookup_volume_to_create(self, project_name, lightos_name):
+        """Look a volume up by name before it is created.
+
+        ICM answers 503 until it has listed every cluster it fronts: until
+        then it cannot tell that the name is free, and creating it could
+        place a second volume of that name on another cluster. Wait a while
+        for a firm answer; the last answer is returned either way.
+        """
+        end = time.time() + self.configuration.lightos_api_service_timeout
+        delay = 1
+        while True:
+            status_code, resp = self._get_lightos_volume(
+                project_name, timeout=self.logical_op_timeout,
+                vol_name=lightos_name)
+            if (not self.cluster.icm or
+                    status_code != httpstatus.SERVICE_UNAVAILABLE):
+                return status_code, resp
+            if time.time() >= end:
+                LOG.warning('LIGHTOS: ICM could not tell whether volume %s'
+                            ' project %s exists, creating it',
+                            lightos_name, project_name)
+                return status_code, resp
+            LOG.debug('LIGHTOS: ICM answered 503 for volume %s project %s,'
+                      ' it has not listed every cluster yet', lightos_name,
+                      project_name)
+            time.sleep(delay)
+            delay = min(delay * 2, 5)
+
     def _create_volume(self, volume, src_snapshot_lightos_name):
         lightos_name = self._lightos_volname(volume)
         # The volume type says where to create the volume. Do not trust an
@@ -922,16 +950,26 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         # openstack to retry the call, it's highly unlikely that we created
         # it but it does not show up yet, so assume that if it does not show
         # up, it was never created
-        status_code, resp = self._get_lightos_volume(project_name,
-                                                     timeout=self.
-                                                     logical_op_timeout,
-                                                     vol_name=lightos_name)
-        if status_code == httpstatus.NOT_FOUND:
+        status_code, resp = self._lookup_volume_to_create(project_name,
+                                                          lightos_name)
+        # A 503 from ICM that outlasted the wait: a cluster stays unlisted,
+        # and must not block every create. ICM refuses a create of a name it
+        # knows, so go on to create.
+        not_known = (httpstatus.NOT_FOUND, httpstatus.SERVICE_UNAVAILABLE) \
+            if self.cluster.icm else (httpstatus.NOT_FOUND,)
+        if status_code in not_known:
             status_code, resp = self._create_new_lightos_volume(
                 os_volume=volume,
                 project_name=project_name,
                 lightos_name=lightos_name,
                 src_snapshot_lightos_name=src_snapshot_lightos_name)
+            if self.cluster.icm and status_code == httpstatus.CONFLICT:
+                # The name is on a cluster ICM had not listed when it
+                # answered the lookup: an earlier invocation created it.
+                LOG.info('LIGHTOS: ICM already holds volume %s project %s,'
+                         ' looking it up again', lightos_name, project_name)
+                status_code, resp = self._lookup_volume_to_create(
+                    project_name, lightos_name)
 
         if status_code in (httpstatus.OK, httpstatus.CREATED):
             lightos_uuid = resp['UUID']
