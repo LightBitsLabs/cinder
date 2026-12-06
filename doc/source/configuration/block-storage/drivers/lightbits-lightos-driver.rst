@@ -136,11 +136,56 @@ Example:
 
    openstack volume type create LightbitsWithQos --property volume_backend_name=<backend_name> --property=lightos:qos_policy=<uuid>
 
+A policy can also be given by its name, with ``lightos:qos_policy_name``.
+A volume type sets one of the two properties, not both:
+
+.. code-block:: bash
+
+   openstack volume type create LightbitsWithQos --property volume_backend_name=<backend_name> --property=lightos:qos_policy_name=<name>
+
 Retyping a volume between two volume types that differ only in
-``lightos:qos_policy`` applies the new policy to the volume in place,
-without a data migration. A retype that changes anything else --
-project, replica count, or compression -- or that removes the policy,
-falls back to the regular host-assisted migration.
+``lightos:qos_policy`` or ``lightos:qos_policy_name`` applies the new
+policy to the volume in place, without a data migration. A retype that
+changes anything else -- project, replica count, or compression -- or
+that removes the policy, falls back to the regular host-assisted
+migration.
+
+Intelligent Cluster Management (ICM)
+------------------------------------
+
+``lightos_api_address`` can name an ICM service that fronts several
+Lightbits clusters in place of the API servers of one cluster. The driver
+detects ICM at startup from the answer to ``GET /api/v2/version``; no
+option selects the mode. ICM decides which cluster each new volume is
+created on. The driver records that cluster with the volume and reads its
+NVMe subsystem and discovery endpoints from ICM at every attach.
+
+.. code-block:: ini
+
+   [lightos-icm]
+   volume_driver = cinder.volume.drivers.lightos.LightOSVolumeDriver
+   volume_backend_name = lightos-icm
+   lightos_api_address = <ICM_IP>
+   lightos_api_port = 443
+   lightos_jwt = <ICM_JWT>
+
+- ``lightos_jwt`` is a token issued by ICM. The driver does not renew it:
+  once it expires every volume operation is refused, while volumes that
+  are already attached keep serving I/O. Replace it in ``cinder.conf``
+  and restart ``cinder-volume`` before it expires.
+- Every host that runs ``cinder-volume`` or ``nova-compute`` must reach the
+  NVMe/TCP network of every cluster behind ICM.
+- A QoS policy is given by name, with ``lightos:qos_policy_name``. The
+  driver does not create policies: the administrator creates a policy of
+  that name on every cluster behind ICM before using the volume type. A
+  volume type with ``lightos:qos_policy`` is rejected behind ICM, because
+  a policy UUID exists on one cluster only.
+- ICM serves a single project. A volume type with a
+  ``lightos:project_name`` other than that project fails to create
+  volumes.
+- A snapshot, and a volume created from a snapshot or from another
+  volume, stay on the cluster of their source. Moving a volume between
+  clusters with a migration or a retype is not supported.
 
 NVNe/TCP and Asymmetric Namespace Access (ANA)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
