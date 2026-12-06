@@ -989,7 +989,12 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                                                      timeout=self.
                                                      logical_op_timeout,
                                                      vol_name=lightos_name)
-        if status_code == httpstatus.NOT_FOUND:
+        # ICM answers 503 while it has not listed every cluster yet: it
+        # cannot tell whether the name exists, and refuses a create of a
+        # name it knows, so go on to create.
+        not_known = (httpstatus.NOT_FOUND, httpstatus.SERVICE_UNAVAILABLE) \
+            if self.cluster.icm else (httpstatus.NOT_FOUND,)
+        if status_code in not_known:
             status_code, resp = self._create_new_lightos_volume(
                 os_volume=volume,
                 project_name=project_name,

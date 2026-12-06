@@ -1746,6 +1746,30 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self.assertIn(reason, str(err))
         db.volume_destroy(self.ctxt, volume.id)
 
+    def test_create_volume_behind_icm_goes_on_when_the_name_lookup_is_503(
+            self):
+        self._behind_icm()
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='icm-503')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        lookup = self.driver._get_lightos_volume
+        calls = []
+
+        def unavailable_once(*args, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return httpstatus.SERVICE_UNAVAILABLE, {}
+            return lookup(*args, **kwargs)
+
+        with mock.patch.object(self.driver, '_get_lightos_volume',
+                               side_effect=unavailable_once):
+            self.driver.create_volume(volume)
+        self.assertEqual(1, len(self.db.get_project('default')['volumes']))
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
     def test_create_volume_behind_icm_with_a_qos_policy_name(self):
         volume, _new_type, _diff = self._qos_retype_setup(
             {}, old_specs={'lightos:qos_policy_name': self.GOLD_QOS_NAME},
