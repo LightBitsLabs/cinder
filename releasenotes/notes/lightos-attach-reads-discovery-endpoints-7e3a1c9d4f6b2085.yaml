@@ -1,0 +1,15 @@
+---
+fixes:
+  - |
+    LightOS driver: the discovery addresses and the subsystem NQN handed to
+    a host at attach were read once when the volume service started. Nodes
+    added or replaced afterwards were not offered to hosts, and an attach
+    failed once every node known at startup was gone. They are now read
+    from the cluster at each attach.
+upgrade:
+  - |
+    LightOS driver: every attach now makes one more call to the cluster,
+    ``GET /api/v2/clusterinfo``, and hands hosts the discovery endpoints
+    and port the cluster lists there. A cluster that does not list them is
+    handled as before, with its nodes and port 8009. No configuration
+    change is needed.

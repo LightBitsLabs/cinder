@@ -1349,15 +1349,54 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         return self._stats
 
+    def _read_discovery_endpoints(self):
+        """Ask the cluster where a host discovers it, None without an answer.
+
+        Also refreshes the subsystem NQN. A cluster that does not list its
+        discovery endpoints has its nodes read in their place.
+        """
+        try:
+            status_code, info = self.cluster.send_cmd(
+                cmd='get_cluster_info', timeout=self.cluster.api_timeout)
+            if status_code == httpstatus.OK and isinstance(info, dict):
+                if info.get('subsystemNQN'):
+                    self.cluster.subsystemNQN = info['subsystemNQN']
+                if info.get('discoveryEndpoints'):
+                    return list(info['discoveryEndpoints'])
+
+            status_code, nodes_info = self.cluster.send_cmd(
+                cmd='get_nodes', timeout=self.cluster.api_timeout)
+        except Exception:
+            LOG.warning("LIGHTOS: no answer from the cluster for its"
+                        " discovery endpoints")
+            return None
+        if (status_code == httpstatus.OK and
+                self.valid_nodes_info(nodes_info) and nodes_info['nodes']):
+            self.cluster.targets = {node['UUID']: node
+                                    for node in nodes_info['nodes']}
+            return None
+
+        LOG.warning("LIGHTOS: could not read the cluster nodes, code: %s",
+                    status_code)
+        return None
+
     def _get_connection_properties(self, project_name, volume):
+        # Nodes are added and replaced while the volume service runs, so
+        # what was read at setup is only used when the cluster cannot say.
+        endpoints = self._read_discovery_endpoints()
+        if endpoints is None:
+            # the nodes do not say their discovery port: use the default
+            endpoints = [
+                '%s:8009' % target['nvmeEndpoint'].rsplit(':', 1)[0]
+                for target in self.cluster.targets.values()]
+
         lightos_targets = {}
-        for target in self.cluster.targets.values():
-            properties = dict()
-            ep = urlparse('//' + target['nvmeEndpoint'])
-            properties['target_portal'] = ep.hostname
-            properties['target_port'] = 8009  # spec specified discovery port
-            properties['transport_type'] = 'tcp'
-            lightos_targets[ep.hostname] = properties
+        for endpoint in endpoints:
+            ep = urlparse('//' + endpoint)
+            lightos_targets[ep.hostname] = {
+                'target_portal': ep.hostname,
+                'target_port': ep.port or 8009,
+                'transport_type': 'tcp'}
 
         server_properties = {}
         server_properties['lightos_nodes'] = lightos_targets
