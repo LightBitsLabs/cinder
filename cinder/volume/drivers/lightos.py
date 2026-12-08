@@ -101,6 +101,10 @@ BLOCK_SIZE = 8
 LIGHTOS = "LIGHTOS"
 INTERM_SNAPSHOT_PREFIX = "for_clone_"
 LIGHTOS_DISCOVERY_PORT = 8009
+# How long an attach waits for ICM to list a cluster, in seconds. ICM lists
+# each cluster every 30 seconds by default, and Cinder's API waits 60 seconds
+# (rpc_response_timeout) for the whole attach.
+ICM_CLUSTER_INFO_WAIT = 45
 STOP_LIGHTOS_CMD_FOR_RETURN_STATUS_LIST = (httpstatus.OK,
                                            httpstatus.BAD_REQUEST,
                                            httpstatus.UNAUTHORIZED,
@@ -1530,16 +1534,31 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         return host, port
 
-    def _get_icm_cluster_details(self, cluster_id):
-        """The cluster ICM reports, None if it cannot be connected to."""
-        status_code, cluster = self.cluster.send_cmd(
-            cmd='get_icm_cluster', timeout=self.logical_op_timeout,
-            cluster_id=cluster_id)
+    def _get_icm_cluster_details(self, cluster_id, wait_until):
+        """The cluster ICM reports, None if it cannot be connected to.
+
+        ICM answers 503 for a cluster it has not listed yet, as after its
+        restart: ask again until wait_until.
+        """
+        delay = 1
+        while True:
+            status_code, cluster = self.cluster.send_cmd(
+                cmd='get_icm_cluster', timeout=self.logical_op_timeout,
+                cluster_id=cluster_id)
+            if (status_code != httpstatus.SERVICE_UNAVAILABLE or
+                    time.time() + delay > wait_until):
+                break
+            LOG.debug('LIGHTOS: ICM answered 503 for cluster %s, it has not'
+                      ' listed it yet', cluster_id)
+            time.sleep(delay)
+            delay = min(delay * 2, 5)
+
         if (status_code != httpstatus.OK or not isinstance(cluster, dict) or
                 not cluster.get('subsystemNQN') or
                 not cluster.get('discoveryEndpoints')):
             LOG.warning('LIGHTOS: ICM did not give the connection details of'
-                        ' cluster %s, code: %s', cluster_id, status_code)
+                        ' cluster %s, code: %s, answer: %s', cluster_id,
+                        status_code, cluster)
             return None
 
         return cluster
@@ -1559,8 +1578,10 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         recorded_id = self._parse_provider_cluster_id(
             volume.get('provider_id'))
 
+        # One wait for the whole call: Cinder's API waits for it.
+        wait_until = time.time() + ICM_CLUSTER_INFO_WAIT
         cluster_id = recorded_id
-        cluster = self._get_icm_cluster_details(recorded_id) \
+        cluster = self._get_icm_cluster_details(recorded_id, wait_until) \
             if recorded_id else None
         if cluster is None:
             # The volume may have moved, or its cluster be registered again
@@ -1572,7 +1593,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                        ' volume %s' % lightos_uuid)
                 raise exception.VolumeBackendAPIException(message=_(msg))
             if cluster_id != recorded_id:
-                cluster = self._get_icm_cluster_details(cluster_id)
+                cluster = self._get_icm_cluster_details(cluster_id,
+                                                        wait_until)
         if cluster is None:
             msg = ('LIGHTOS: could not get the connection details of cluster'
                    ' %s, which holds volume %s, from ICM' %

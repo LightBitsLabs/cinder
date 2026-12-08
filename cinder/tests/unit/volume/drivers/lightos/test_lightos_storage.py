@@ -755,10 +755,79 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
             return send_cmd(cmd, timeout, **kwargs)
 
         self.driver.cluster.send_cmd = unavailable
-        data = self.driver.initialize_connection(
-            volume, get_connector_properties())['data']
+        with mock.patch.object(lightos, 'ICM_CLUSTER_INFO_WAIT', 0):
+            data = self.driver.initialize_connection(
+                volume, get_connector_properties())['data']
         self.assertEqual('nqn.moved', data['subsysnqn'])
         self.assertEqual('moved', volume.provider_id.split(' ')[2])
+
+        self.driver.cluster.send_cmd = send_cmd
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def _icm_cluster_answering_503(self, times):
+        """Have ICM answer 503 for a cluster that many times, then as before.
+
+        :returns: the list the cluster calls are recorded in
+        """
+        send_cmd = self.driver.cluster.send_cmd
+        calls = []
+
+        def unavailable(cmd, timeout, **kwargs):
+            if cmd == 'get_icm_cluster':
+                calls.append(kwargs['cluster_id'])
+                if len(calls) <= times:
+                    return (httpstatus.SERVICE_UNAVAILABLE,
+                            {'message': 'has not yet reported'})
+            return send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = unavailable
+        return calls
+
+    def test_initialize_connection_behind_icm_waits_out_a_503(self):
+        self._icm_connector()
+        self._behind_icm()
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        send_cmd = self.driver.cluster.send_cmd
+        calls = self._icm_cluster_answering_503(2)
+        self.icm_calls.clear()
+
+        with mock.patch.object(lightos.time, 'sleep') as sleep:
+            data = self.driver.initialize_connection(
+                volume, get_connector_properties())['data']
+        self.assertEqual([mock.call(1), mock.call(2)], sleep.call_args_list)
+        self.assertEqual(3, len(calls))
+        # the recorded cluster answered in the end: no lookup of the volume
+        self.assertNotIn('get_volume', self.icm_calls)
+        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNQN'], data['subsysnqn'])
+
+        self.driver.cluster.send_cmd = send_cmd
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_initialize_connection_behind_icm_fails_when_503_outlasts_the_wait(
+            self):
+        self._icm_connector()
+        self._behind_icm()
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        send_cmd = self.driver.cluster.send_cmd
+        calls = self._icm_cluster_answering_503(1000)
+        now = [0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(lightos.time, 'sleep', side_effect=sleep), \
+                mock.patch.object(lightos.time, 'time',
+                                  side_effect=lambda: now[0]):
+            self.assertRaises(exception.VolumeBackendAPIException,
+                              self.driver.initialize_connection,
+                              volume, get_connector_properties())
+        # one wait covers the whole attach
+        self.assertLessEqual(now[0], lightos.ICM_CLUSTER_INFO_WAIT)
+        self.assertGreater(len(calls), 5)
 
         self.driver.cluster.send_cmd = send_cmd
         self.driver.delete_volume(volume)
