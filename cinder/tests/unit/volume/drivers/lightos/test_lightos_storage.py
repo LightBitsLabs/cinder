@@ -390,6 +390,12 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                                     kwargs["snapshot_name"])
             elif cmd == "update_volume":
                 return self.db.update_volume_by_uuid(**kwargs)
+            elif cmd == "list_volumes":
+                project = self.db.get_project(kwargs["project_name"])
+                if project is None and kwargs["project_name"] != "default":
+                    return httpstatus.NOT_FOUND, None
+                return httpstatus.OK, {"volumes": (project or {}).get(
+                    "volumes", [])}
             elif cmd == "rename_volume":
                 return self.db.update_volume_by_uuid(
                     kwargs["project_name"],
@@ -1930,6 +1936,190 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         send_cmd.assert_not_called()
         self.assertEqual([lightos_vol],
                          self.db.get_project('goose')['volumes'])
+
+    # get_manageable_volumes
+
+    def _listing_setup(self, **overrides):
+        """A volume in project goose, whose type is on this backend."""
+        return self._manage_setup(
+            extra_specs={'volume_backend_name': VOLUME_BACKEND_NAME},
+            **overrides)
+
+    def _add_lightos_volume(self, project_name, name, size=GIB,
+                            **overrides):
+        lightos_vol = {
+            "project_name": project_name,
+            "name": name,
+            "size": str(size),
+            "acl": {'values': ['ALLOW_NONE']},
+            "IPAcl": {'values': ['ALLOW_NONE']},
+            "state": "Available",
+            "connectedHosts": [],
+        }
+        lightos_vol.update(overrides)
+        self.db.create_volume(lightos_vol)
+        return lightos_vol
+
+    def _list_manageable(self, marker=None, limit=1000, offset=0,
+                         sort_keys=('reference',), sort_dirs=('asc',)):
+        return self.driver.get_manageable_volumes(
+            [], marker, limit, offset, list(sort_keys), list(sort_dirs))
+
+    def _entry(self, name):
+        entries = [e for e in self._list_manageable()
+                   if e['reference']['source-name'] == name]
+        self.assertEqual(1, len(entries), name)
+        return entries[0]
+
+    def test_get_manageable_volumes_lists_the_backend_projects(self):
+        _volume, goose_vol = self._listing_setup(size=4 * self.GIB + 1)
+        default_vol = self._add_lightos_volume('default', 'in-default')
+        # A project of another backend is not listed.
+        self._add_lightos_volume('elsewhere', 'other-backend')
+        test_utils.create_volume_type(
+            self.ctxt, self, name='other_type',
+            extra_specs={'lightos:project_name': 'elsewhere',
+                         'volume_backend_name': 'other_backend'})
+
+        self.assertEqual(
+            [{'reference': {'source-name': 'external-vol'},
+              'size': 5, 'safe_to_manage': True, 'reason_not_safe': None,
+              'cinder_id': None,
+              'extra_info': 'LightOS project: goose, UUID: %s' %
+              goose_vol['UUID']},
+             {'reference': {'source-name': 'in-default'},
+              'size': 1, 'safe_to_manage': True, 'reason_not_safe': None,
+              'cinder_id': None,
+              'extra_info': 'LightOS project: default, UUID: %s' %
+              default_vol['UUID']}],
+            self._list_manageable(sort_keys=('size',), sort_dirs=('desc',)))
+
+    def test_get_manageable_volumes_lists_types_without_a_backend(self):
+        """The scheduler can place a type without a backend name here."""
+        self.driver.do_setup(None)
+        test_utils.create_volume_type(
+            self.ctxt, self, name='any_backend',
+            extra_specs={'lightos:project_name': 'duck'})
+        self._add_lightos_volume('duck', 'in-duck')
+
+        self.assertTrue(self._entry('in-duck')['safe_to_manage'])
+
+    def test_get_manageable_volumes_skips_a_missing_project(self):
+        """A type naming a project the cluster lacks hides nothing."""
+        self._listing_setup()
+        test_utils.create_volume_type(
+            self.ctxt, self, name='typo_type',
+            extra_specs={'lightos:project_name': 'no-such-project'})
+
+        self.assertEqual(['external-vol'],
+                         [e['reference']['source-name']
+                          for e in self._list_manageable()])
+
+    def _forbid(self, project_name):
+        default_send_cmd = self.driver.cluster.send_cmd
+
+        def forbidden(cmd, timeout, **kwargs):
+            if (cmd == 'list_volumes' and
+                    kwargs['project_name'] == project_name):
+                return httpstatus.FORBIDDEN, None
+            return default_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = forbidden
+
+    def test_get_manageable_volumes_skips_a_forbidden_project(self):
+        """Volumes the cluster user cannot see, it cannot manage either."""
+        self._listing_setup()
+        self._add_lightos_volume('default', 'in-default')
+        self._forbid('default')
+
+        self.assertEqual(['external-vol'],
+                         [e['reference']['source-name']
+                          for e in self._list_manageable()])
+
+    def test_get_manageable_volumes_reports_a_managed_volume(self):
+        volume, lightos_vol = self._listing_setup()
+        self.driver.manage_existing(volume, {'source-name': 'external-vol'})
+
+        entry = self._entry('volume-%s' % volume.id)
+        self.assertFalse(entry['safe_to_manage'])
+        self.assertEqual(volume.id, entry['cinder_id'])
+        self.assertIn(lightos_vol['UUID'], entry['extra_info'])
+
+    def test_get_manageable_volumes_reports_a_migrated_volume(self):
+        volume, lightos_vol = self._listing_setup()
+        gone_id = str(uuid.uuid4())
+        lightos_vol['name'] = 'volume-%s' % gone_id
+        migrated = test_utils.create_volume(
+            self.ctxt, size=4, volume_type_id=volume.volume_type_id,
+            _name_id=gone_id)
+        self.addCleanup(db.volume_destroy, self.ctxt, migrated.id)
+
+        entry = self._entry('volume-%s' % gone_id)
+        self.assertFalse(entry['safe_to_manage'])
+        self.assertEqual(migrated.id, entry['cinder_id'])
+
+    def test_get_manageable_volumes_agrees_with_manage(self):
+        """Never list as safe a volume manage_existing would refuse."""
+        volume, _ = self._listing_setup()
+        cases = {
+            'connected': {'connectedHosts': ['host-1']},
+            'acl': {'acl': {'values': ['nqn.2014-08.org.nvmexpress:h1']}},
+            'open-acl': {'acl': {'values': ['ALLOW_ANY']}},
+            'creating': {'state': 'Creating'},
+            'no-size': {'size': 'lots'},
+            'open-ipacl': {'IPAcl': {'values': ['ALLOW_ANY']}},
+        }
+        for name, overrides in cases.items():
+            self._add_lightos_volume('goose', name, **overrides)
+
+        for name in list(cases) + ['external-vol']:
+            entry = self._entry(name)
+            ref = {'source-name': name}
+            if entry['safe_to_manage']:
+                self.assertIsNone(entry['reason_not_safe'])
+                self.driver.manage_existing_get_size(volume, ref)
+                continue
+            exc = self.assertRaises(exception.ManageExistingInvalidReference,
+                                    self.driver.manage_existing_get_size,
+                                    volume, ref)
+            self.assertIn(entry['reason_not_safe'], str(exc))
+
+        self.assertTrue(self._entry('open-ipacl')['safe_to_manage'])
+        connected = self._entry('connected')
+        self.assertIn('connected to', connected['reason_not_safe'])
+        self.assertEqual(1, connected['size'])
+        self.assertEqual(0, self._entry('no-size')['size'])
+        self.assertIn('ACL', self._entry('acl')['reason_not_safe'])
+
+    def test_get_manageable_volumes_paginates(self):
+        self._listing_setup()
+        for i in range(1, 4):
+            self._add_lightos_volume('default', 'vol-%d' % i,
+                                     size=i * self.GIB)
+
+        def sizes(**kwargs):
+            return [e['size'] for e in self._list_manageable(
+                sort_keys=('size',), sort_dirs=('asc',), **kwargs)]
+
+        self.assertEqual([1, 2, 3, 4], sizes())
+        self.assertEqual([1, 2], sizes(limit=2))
+        self.assertEqual([3, 4], sizes(limit=2, offset=2))
+        marker = self._entry('vol-2')['reference']
+        self.assertEqual([3], sizes(limit=1, marker=marker))
+
+    def test_get_manageable_volumes_fails_on_an_unlistable_project(self):
+        self._listing_setup()
+        self._add_lightos_volume('default', 'in-default')
+        default_send_cmd = self.driver.cluster.send_cmd
+
+        def goose_unreachable(cmd, timeout, **kwargs):
+            if cmd == 'list_volumes' and kwargs['project_name'] == 'goose':
+                return httpstatus.SERVICE_UNAVAILABLE, None
+            return default_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = goose_unreachable
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self._list_manageable)
 
 
 class LightOSObfuscateCredentialTest(test.TestCase):

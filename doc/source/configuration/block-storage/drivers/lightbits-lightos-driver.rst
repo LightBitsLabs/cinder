@@ -173,6 +173,15 @@ the volumes it creates, applies the ``lightos:qos_policy`` of the volume
 type, and grows the volume to a whole number of GiB. If any of that fails
 the old name is restored. The data is not touched.
 
+``cinder manageable-list <host>`` lists the volumes of the ``default``
+project and of every project named by a volume type that can land on this
+backend: its ``volume_backend_name`` matches or is unset. A volume is listed
+as safe to manage when the checks above pass. Its project and UUID are shown
+in the extra info; manage it with a volume type naming that project. A
+project that does not exist or that the cluster user cannot see is skipped
+with a warning; any other failure to list a project fails the command rather
+than return a partial list.
+
 Unmanaging a volume leaves it on the cluster as it is, under the name Cinder
 gave it. Managing and unmanaging snapshots is not supported.
 
