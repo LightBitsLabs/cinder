@@ -76,7 +76,7 @@ FAKE_ICM_VERSION: Dict = {
 
 FAKE_ICM_CLUSTER: Dict = {
     'id': '01a236c1-fe88-7253-9c83-f2d2450a6d0d',
-    'subsystemNqn': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:'
+    'subsystemNQN': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:'
                     'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
     'discoveryEndpoints': ['10.20.0.1:8009', '10.20.0.2:8010'],
 }
@@ -597,7 +597,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self.assertEqual(1, self.icm_calls.count('get_icm_cluster'))
         data = connection_props['data']
         self.assertEqual('lightos', connection_props['driver_volume_type'])
-        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNqn'],
+        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNQN'],
                          data['subsysnqn'])
         self.assertEqual(
             self.db.data['projects']['default']['volumes'][0]['UUID'],
@@ -624,7 +624,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         clusters = {
             'cluster-%d' % i: {
                 'id': 'cluster-%d' % i,
-                'subsystemNqn': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:%d' % i,
+                'subsystemNQN': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:%d' % i,
                 'discoveryEndpoints': ['10.30.%d.1:8009' % i]}
             for i in range(2)}
         self._behind_icm(placement, clusters, create_names_cluster=False)
@@ -673,7 +673,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
             {'provider_id': ' '.join(volume.provider_id.split(' ')[:2])})
         data = self.driver.initialize_connection(
             volume, get_connector_properties())['data']
-        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNqn'], data['subsysnqn'])
+        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNQN'], data['subsysnqn'])
 
         self.driver.delete_volume(volume)
         db.volume_destroy(self.ctxt, volume.id)
@@ -689,7 +689,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         volume.save()
         data = self.driver.initialize_connection(
             volume, get_connector_properties())['data']
-        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNqn'], data['subsysnqn'])
+        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNQN'], data['subsysnqn'])
         # the cluster the volume is on is recorded for the next attach
         expected = ' '.join(fields[:2] + [FAKE_ICM_CLUSTER['id']])
         self.assertEqual(expected, volume.provider_id)
@@ -731,7 +731,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                side_effect=exception.CinderException):
             data = self.driver.initialize_connection(
                 volume, get_connector_properties())['data']
-        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNqn'], data['subsysnqn'])
+        self.assertEqual(FAKE_ICM_CLUSTER['subsystemNQN'], data['subsysnqn'])
 
         self.driver.delete_volume(volume)
         db.volume_destroy(self.ctxt, volume.id)
@@ -740,7 +740,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         """Any failure of the recorded cluster has the volume looked up."""
         self._icm_connector()
         clusters = {'moved': dict(FAKE_ICM_CLUSTER, id='moved',
-                                  subsystemNqn='nqn.moved')}
+                                  subsystemNQN='nqn.moved')}
         placement = {}
         self._behind_icm(placement, clusters)
         self.driver.do_setup(None)
