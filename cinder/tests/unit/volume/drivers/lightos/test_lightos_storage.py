@@ -634,6 +634,22 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         db.volume_destroy(self.ctxt, volume2.id)
         db.volume_destroy(self.ctxt, volume3.id)
 
+    def test_extend_volume_fails_when_every_attempt_was_refused(self):
+        self.driver.do_setup(None)
+        self.driver.logical_op_timeout = 2
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='extend-refused')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.driver.create_volume(volume)
+        refused = exception.ExtendVolumeError(reason='size too large')
+        with mock.patch.object(self.driver, '_extend_volume',
+                               side_effect=refused):
+            self.assertRaises(exception.ExtendVolumeError,
+                              self.driver.extend_volume, volume, 300000)
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
     def test_extend_volume_should_fail_if_volume_does_not_exist(self):
         self.driver.do_setup(None)
 
@@ -740,6 +756,91 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
 
         self.driver.delete_volume(volume)
         db.volume_destroy(self.ctxt, volume.id)
+
+    def _attach_after_setup(self, cluster_info, nodes):
+        """Attach with the cluster answering these once setup is done.
+
+        Each is a (status, data) answer or an exception to raise.
+        """
+        InitialConnectorMock.nqn = "hostnqn1"
+        InitialConnectorMock.found_discovery_client = True
+        InitialConnectorMock.host_ips = FAKE_HOST_IPS
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='my_vol_type')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.driver.create_volume(volume)
+        cluster_send_cmd = self.driver.cluster.send_cmd
+        answers = {"get_cluster_info": cluster_info, "get_nodes": nodes}
+        self.calls = []
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            self.calls.append(cmd)
+            if cmd in answers:
+                if isinstance(answers[cmd], Exception):
+                    raise answers[cmd]
+                return answers[cmd]
+            return cluster_send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        data = self.driver.initialize_connection(
+            volume, get_connector_properties())['data']
+        self.driver.cluster.send_cmd = cluster_send_cmd
+
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+        return data
+
+    def test_initialize_connection_reads_the_discovery_endpoints(self):
+        info = dict(FAKE_LIGHTOS_CLUSTER_INFO,
+                    subsystemNQN='nqn.2016-01.com.lightbitslabs:uuid:new',
+                    discoveryEndpoints=['192.168.75.10:8009',
+                                        '192.168.75.19:8010'])
+        data = self._attach_after_setup((httpstatus.OK, info),
+                                        RuntimeError('must not be called'))
+        self.assertNotIn('get_nodes', self.calls)
+        self.assertEqual(info['subsystemNQN'], data['subsysnqn'])
+        self.assertEqual(
+            {'192.168.75.10': {'target_portal': '192.168.75.10',
+                               'target_port': 8009,
+                               'transport_type': 'tcp'},
+             '192.168.75.19': {'target_portal': '192.168.75.19',
+                               'target_port': 8010,
+                               'transport_type': 'tcp'}},
+            data['lightos_nodes'])
+
+    def test_initialize_connection_falls_back_to_the_nodes(self):
+        """A cluster that lists no discovery endpoints has its nodes read."""
+        nodes = {"nodes": [
+            {"UUID": "926e6df8-73e1-11ec-a624-000000000001",
+             "nvmeEndpoint": "192.168.75.10:4420"},
+            {"UUID": "926e6df8-73e1-11ec-a624-000000000009",
+             "nvmeEndpoint": "192.168.75.19:4420"}]}
+        data = self._attach_after_setup(
+            (httpstatus.OK, FAKE_LIGHTOS_CLUSTER_INFO), (httpstatus.OK, nodes))
+        self.assertEqual(['192.168.75.10', '192.168.75.19'],
+                         sorted(data['lightos_nodes']))
+        self.assertEqual(
+            {8009}, {n['target_port'] for n in data['lightos_nodes'].values()})
+        self.assertEqual(FAKE_LIGHTOS_CLUSTER_INFO['subsystemNQN'],
+                         data['subsysnqn'])
+
+    def test_initialize_connection_keeps_what_setup_read_on_failure(self):
+        known = ['192.168.75.10', '192.168.75.11', '192.168.75.12']
+        data = self._attach_after_setup(
+            (httpstatus.SERVICE_UNAVAILABLE, None),
+            (httpstatus.SERVICE_UNAVAILABLE, None))
+        self.assertEqual(known, sorted(data['lightos_nodes']))
+        self.assertEqual(FAKE_LIGHTOS_CLUSTER_INFO['subsystemNQN'],
+                         data['subsysnqn'])
+
+    def test_initialize_connection_keeps_what_setup_read_on_no_answer(self):
+        known = ['192.168.75.10', '192.168.75.11', '192.168.75.12']
+        data = self._attach_after_setup(
+            exception.VolumeDriverException(message='no answer'),
+            exception.VolumeDriverException(message='no answer'))
+        self.assertEqual(known, sorted(data['lightos_nodes']))
 
     def test_initialize_connection_ipacl_disabled(self):
         self.driver.configuration.lightos_use_ipacl = False
