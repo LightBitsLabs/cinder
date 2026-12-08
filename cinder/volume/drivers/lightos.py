@@ -1347,7 +1347,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         Both a LightOS cluster and ICM answer GET /api/v2/version. ICM names
         itself in serviceType; a cluster names itself a cluster or, before
-        it had the field, leaves it out.
+        it had the field, leaves it out. A cluster from before the call
+        answers 404.
         """
         status_code, info = self.cluster.send_cmd(
             cmd='get_version', timeout=self.logical_op_timeout)
@@ -1356,6 +1357,13 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             raise exception.InvalidAuthKey(message=_(msg))
         if status_code == httpstatus.OK and isinstance(info, dict):
             return str(info.get('serviceType', '')).upper() == 'ICM'
+        if status_code in (httpstatus.NOT_FOUND,
+                           httpstatus.METHOD_NOT_ALLOWED):
+            # ICM always serves the version call: a server that does not
+            # know it is a cluster from before the call was added.
+            LOG.info('LIGHTOS: the API endpoint does not serve the version'
+                     ' call, code: %s; taking it for a cluster', status_code)
+            return False
         # No answer to read: an ICM that is overloaded or starting must not
         # be taken for a cluster. Failing setup has the volume manager retry.
         msg = ('LIGHTOS: could not tell whether the API endpoint is a cluster'

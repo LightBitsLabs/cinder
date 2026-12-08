@@ -515,6 +515,21 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self.assertRaises(exception.VolumeBackendAPIException,
                           self.driver.do_setup, None)
 
+    def test_setup_is_not_icm_for_a_cluster_without_the_version_call(self):
+        """A cluster from before GET /api/v2/version still sets up."""
+        cluster_send_cmd = self.driver.cluster.send_cmd
+        for status in (httpstatus.NOT_FOUND, httpstatus.METHOD_NOT_ALLOWED):
+            def send_cmd_mock(cmd, timeout, status=status, **kwargs):
+                if cmd == "get_version":
+                    return (status, None)
+                return cluster_send_cmd(cmd, timeout, **kwargs)
+
+            self.driver.cluster.send_cmd = send_cmd_mock
+            self.driver.do_setup(None)
+            self.assertFalse(self.driver.cluster.icm)
+            self.assertEqual(FAKE_LIGHTOS_CLUSTER_INFO['subsystemNQN'],
+                             self.driver.cluster.subsystemNQN)
+
     def test_setup_is_not_icm_for_a_cluster_that_names_itself(self):
         cluster_send_cmd = self.driver.cluster.send_cmd
 
