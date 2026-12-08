@@ -75,7 +75,7 @@ FAKE_ICM_VERSION: Dict = {
 }
 
 FAKE_ICM_CLUSTER: Dict = {
-    'id': '01a236c1-fe88-7253-9c83-f2d2450a6d0d',
+    'UUID': '01a236c1-fe88-7253-9c83-f2d2450a6d0d',
     'subsystemNQN': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:'
                     'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
     'discoveryEndpoints': ['10.20.0.1:8009', '10.20.0.2:8010'],
@@ -455,7 +455,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         cluster_send_cmd = self.driver.cluster.send_cmd
         placement = {} if placement is None else placement
         clusters = {} if clusters is None else clusters
-        clusters.setdefault(FAKE_ICM_CLUSTER['id'], FAKE_ICM_CLUSTER)
+        clusters.setdefault(FAKE_ICM_CLUSTER['UUID'], FAKE_ICM_CLUSTER)
         self.icm_calls = []
 
         def send_cmd_mock(cmd, timeout, **kwargs):
@@ -476,7 +476,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                 cmd == "create_volume" and create_names_cluster)
             if names_cluster and isinstance(data, dict) and 'UUID' in data:
                 data = dict(data, clusterId=placement.get(
-                    data['UUID'], FAKE_ICM_CLUSTER['id']))
+                    data['UUID'], FAKE_ICM_CLUSTER['UUID']))
             return (status, data)
 
         self.driver.cluster.send_cmd = send_cmd_mock
@@ -554,7 +554,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         volume = self._create_icm_volume()
         lightos_vol = self.db.data['projects']['default']['volumes'][0]
         self.assertEqual(
-            'default %s %s' % (lightos_vol['UUID'], FAKE_ICM_CLUSTER['id']),
+            'default %s %s' % (lightos_vol['UUID'], FAKE_ICM_CLUSTER['UUID']),
             volume.provider_id)
 
         self.driver.delete_volume(volume)
@@ -565,7 +565,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self._behind_icm(create_names_cluster=False)
         self.driver.do_setup(None)
         volume = self._create_icm_volume()
-        self.assertEqual(FAKE_ICM_CLUSTER['id'],
+        self.assertEqual(FAKE_ICM_CLUSTER['UUID'],
                          volume.provider_id.split(' ')[2])
 
         self.driver.delete_volume(volume)
@@ -623,7 +623,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         placement = {}
         clusters = {
             'cluster-%d' % i: {
-                'id': 'cluster-%d' % i,
+                'UUID': 'cluster-%d' % i,
                 'subsystemNQN': 'nqn.2014-08.org.nvmexpress:NVMf:uuid:%d' % i,
                 'discoveryEndpoints': ['10.30.%d.1:8009' % i]}
             for i in range(2)}
@@ -691,7 +691,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
             volume, get_connector_properties())['data']
         self.assertEqual(FAKE_ICM_CLUSTER['subsystemNQN'], data['subsysnqn'])
         # the cluster the volume is on is recorded for the next attach
-        expected = ' '.join(fields[:2] + [FAKE_ICM_CLUSTER['id']])
+        expected = ' '.join(fields[:2] + [FAKE_ICM_CLUSTER['UUID']])
         self.assertEqual(expected, volume.provider_id)
         self.assertEqual(
             expected, objects.Volume.get_by_id(self.ctxt,
@@ -750,7 +750,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
 
         def unavailable(cmd, timeout, **kwargs):
             if (cmd == 'get_icm_cluster' and
-                    kwargs['cluster_id'] == FAKE_ICM_CLUSTER['id']):
+                    kwargs['cluster_id'] == FAKE_ICM_CLUSTER['UUID']):
                 return httpstatus.SERVICE_UNAVAILABLE, None
             return send_cmd(cmd, timeout, **kwargs)
 
@@ -781,7 +781,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
         self._icm_connector()
         cluster = dict(FAKE_ICM_CLUSTER, discoveryEndpoints=[
             '10.20.0.1:8009', '10.20.0.1:8010', '[fd00::1]:8009'])
-        self._behind_icm(clusters={FAKE_ICM_CLUSTER['id']: cluster})
+        self._behind_icm(clusters={FAKE_ICM_CLUSTER['UUID']: cluster})
         self.driver.do_setup(None)
         volume = self._create_icm_volume()
         nodes = self.driver.initialize_connection(
@@ -797,7 +797,7 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
     def test_initialize_connection_behind_icm_bad_endpoint_adds_no_acl(self):
         self._icm_connector()
         cluster = dict(FAKE_ICM_CLUSTER, discoveryEndpoints=['10.20.0.1:x'])
-        self._behind_icm(clusters={FAKE_ICM_CLUSTER['id']: cluster})
+        self._behind_icm(clusters={FAKE_ICM_CLUSTER['UUID']: cluster})
         self.driver.do_setup(None)
         volume = self._create_icm_volume()
         self.icm_calls.clear()
