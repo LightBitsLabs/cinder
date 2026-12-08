@@ -185,6 +185,8 @@ class DBMock(object):
             volume["IPAcl"] = {'values': kwargs.get('ip_acl')}
         if kwargs.get("qos_policy", None):
             volume["qosPolicyUUID"] = kwargs["qos_policy"]
+        if kwargs.get("new_name", None):
+            volume["name"] = kwargs["new_name"]
         volume["ETag"] = get_vol_etag(volume)
         return httpstatus.OK, volume
 
@@ -388,6 +390,11 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                                     kwargs["snapshot_name"])
             elif cmd == "update_volume":
                 return self.db.update_volume_by_uuid(**kwargs)
+            elif cmd == "rename_volume":
+                return self.db.update_volume_by_uuid(
+                    kwargs["project_name"],
+                    kwargs["volume_uuid"],
+                    new_name=kwargs["new_name"])
 
             else:
                 raise RuntimeError(
@@ -1589,6 +1596,340 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
             {'Proxy-Authorization': 'Bearer ' + FAKE_JWT})
         self.assertNotIn(FAKE_JWT, logged)
         self.assertIn('Bearer ****1234', logged)
+
+    # manage / unmanage
+
+    GIB = 1024 ** 3
+
+    def _manage_setup(self, name='external-vol', size=4 * GIB,
+                      project_name='goose', extra_specs=None, **overrides):
+        """A LightOS volume Cinder did not create, and a volume to adopt it.
+
+        LightOS reports a volume's size in bytes.
+        """
+        self.driver.do_setup(None)
+
+        specs = {'lightos:project_name': project_name}
+        specs.update(extra_specs or {})
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, extra_specs=specs, name='manage_type')
+        volume = test_utils.create_volume(self.ctxt, size=0,
+                                          volume_type_id=vol_type.id,
+                                          status='managing')
+        self.addCleanup(db.volume_destroy, self.ctxt, volume.id)
+
+        lightos_vol = {
+            "project_name": project_name,
+            "name": name,
+            "size": str(size),
+            "acl": {'values': ['ALLOW_NONE']},
+            "IPAcl": {'values': ['ALLOW_NONE']},
+            "state": "Available",
+            "connectedHosts": [],
+        }
+        lightos_vol.update(overrides)
+        self.db.create_volume(lightos_vol)
+        return volume, lightos_vol
+
+    def test_manage_existing_by_name(self):
+        volume, lightos_vol = self._manage_setup()
+        ref = {'source-name': 'external-vol'}
+
+        self.assertEqual(4, self.driver.manage_existing_get_size(volume, ref))
+        model_update = self.driver.manage_existing(volume, ref)
+
+        self.assertEqual(
+            {'provider_id': 'goose %s' % lightos_vol['UUID']}, model_update)
+        # Renamed to what the rest of the driver looks it up by.
+        self.assertEqual('volume-%s' % volume.id, lightos_vol['name'])
+        self.assertEqual(str(4 * self.GIB), lightos_vol['size'])
+
+    def test_manage_existing_by_uuid(self):
+        volume, lightos_vol = self._manage_setup()
+        ref = {'source-id': lightos_vol['UUID']}
+
+        self.assertEqual(4, self.driver.manage_existing_get_size(volume, ref))
+        model_update = self.driver.manage_existing(volume, ref)
+
+        self.assertEqual(
+            {'provider_id': 'goose %s' % lightos_vol['UUID']}, model_update)
+        self.assertEqual('volume-%s' % volume.id, lightos_vol['name'])
+
+    def test_managed_volume_is_usable(self):
+        """A managed volume attaches, extends and deletes like any other."""
+        volume, lightos_vol = self._manage_setup()
+        volume.update(self.driver.manage_existing(
+            volume, {'source-name': 'external-vol'}))
+        volume.update({'size': 4, 'status': 'available'})
+        volume.save()
+
+        connector = dict(nqn=FAKE_CLIENT_HOSTNQN, found_dsc=True,
+                         host_ips=FAKE_HOST_IPS)
+        connection = self.driver.initialize_connection(volume, connector)
+        self.assertEqual(lightos_vol['UUID'], connection['data']['uuid'])
+        self.assertIn(FAKE_CLIENT_HOSTNQN, lightos_vol['acl']['values'])
+
+        self.driver.terminate_connection(volume, connector)
+        self.assertEqual(['ALLOW_NONE'], lightos_vol['acl']['values'])
+
+        self.driver.extend_volume(volume, 6)
+        self.assertEqual('6 gib', lightos_vol['size'])
+
+        self.driver.delete_volume(volume)
+        self.assertEqual([], self.db.get_project('goose')['volumes'])
+
+    def test_manage_existing_rounds_up_and_grows_the_volume(self):
+        volume, lightos_vol = self._manage_setup(size=3 * self.GIB + 1)
+        ref = {'source-name': 'external-vol'}
+
+        self.assertEqual(4, self.driver.manage_existing_get_size(volume, ref))
+        self.driver.manage_existing(volume, ref)
+
+        self.assertEqual('4 gib', lightos_vol['size'])
+
+    def test_manage_existing_applies_the_type_qos_policy(self):
+        volume, lightos_vol = self._manage_setup(
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS},
+            qosPolicyUUID=self.SILVER_QOS)
+
+        self.driver.manage_existing(volume, {'source-name': 'external-vol'})
+
+        self.assertEqual(self.GOLD_QOS, lightos_vol['qosPolicyUUID'])
+
+    def _assert_manage_refused(self, volume, ref, exc, lightos_vol):
+        name = lightos_vol['name']
+        self.assertRaises(exc, self.driver.manage_existing_get_size,
+                          volume, ref)
+        self.assertRaises(exc, self.driver.manage_existing, volume, ref)
+        self.assertEqual(name, lightos_vol['name'])
+
+    def test_manage_existing_is_retryable(self):
+        """Managing again into the same volume is not "already managed"."""
+        volume, lightos_vol = self._manage_setup()
+        first = self.driver.manage_existing(
+            volume, {'source-name': 'external-vol'})
+
+        ref = {'source-id': lightos_vol['UUID']}
+        self.assertEqual(4, self.driver.manage_existing_get_size(volume, ref))
+        self.assertEqual(first, self.driver.manage_existing(volume, ref))
+        self.assertEqual('volume-%s' % volume.id, lightos_vol['name'])
+
+    def test_manage_existing_refuses_an_unreadable_size(self):
+        volume, lightos_vol = self._manage_setup(size='lots')
+        self._assert_manage_refused(
+            volume, {'source-name': 'external-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_requires_a_reference(self):
+        volume, lightos_vol = self._manage_setup()
+        self._assert_manage_refused(
+            volume, {'name': 'external-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_volume_not_found(self):
+        volume, lightos_vol = self._manage_setup()
+        self._assert_manage_refused(
+            volume, {'source-name': 'no-such-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_only_looks_in_the_type_project(self):
+        volume, lightos_vol = self._manage_setup(project_name='goose')
+        self.db.get_project('goose')['volumes'].remove(lightos_vol)
+        self.db.get_or_create_project('fox')['volumes'] = [lightos_vol]
+
+        self._assert_manage_refused(
+            volume, {'source-name': 'external-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_id_and_name_must_agree(self):
+        volume, lightos_vol = self._manage_setup()
+        self._assert_manage_refused(
+            volume, {'source-id': lightos_vol['UUID'],
+                     'source-name': 'another-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_refuses_an_unavailable_volume(self):
+        volume, lightos_vol = self._manage_setup(state='Updating')
+        self._assert_manage_refused(
+            volume, {'source-name': 'external-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_refuses_a_connected_volume(self):
+        volume, lightos_vol = self._manage_setup(
+            connectedHosts=['nqn.2014-08.org.nvmexpress:uuid:other'])
+        self._assert_manage_refused(
+            volume, {'source-name': 'external-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_refuses_a_volume_with_an_acl(self):
+        volume, lightos_vol = self._manage_setup(
+            acl={'values': ['nqn.2014-08.org.nvmexpress:uuid:other']})
+        self._assert_manage_refused(
+            volume, {'source-name': 'external-vol'},
+            exception.ManageExistingInvalidReference, lightos_vol)
+
+    def test_manage_existing_closes_an_open_ip_acl(self):
+        """A volume created without an IP ACL may be open to any IP."""
+        volume, lightos_vol = self._manage_setup(
+            IPAcl={'values': ['ALLOW_ANY']})
+
+        self.driver.manage_existing(volume, {'source-name': 'external-vol'})
+
+        self.assertEqual(['ALLOW_NONE'], lightos_vol['IPAcl']['values'])
+        self.assertEqual(['ALLOW_NONE'], lightos_vol['acl']['values'])
+
+    def test_manage_existing_ignores_the_ip_acl_when_ipacl_is_off(self):
+        self.driver.configuration.lightos_use_ipacl = False
+        volume, lightos_vol = self._manage_setup(
+            IPAcl={'values': ['ALLOW_ANY']})
+
+        self.driver.manage_existing(volume, {'source-name': 'external-vol'})
+
+        self.assertEqual('volume-%s' % volume.id, lightos_vol['name'])
+        self.assertEqual(['ALLOW_ANY'], lightos_vol['IPAcl']['values'])
+
+    def test_manage_existing_refuses_a_managed_volume(self):
+        volume, lightos_vol = self._manage_setup()
+        self.driver.manage_existing(volume, {'source-name': 'external-vol'})
+
+        other = test_utils.create_volume(self.ctxt, size=0,
+                                         volume_type_id=volume.volume_type_id,
+                                         status='managing')
+        self.addCleanup(db.volume_destroy, self.ctxt, other.id)
+        self._assert_manage_refused(
+            other, {'source-id': lightos_vol['UUID']},
+            exception.ManageExistingAlreadyManaged, lightos_vol)
+
+    def test_manage_existing_refuses_a_migrated_volume(self):
+        """A migrated volume is named after a Cinder volume that is gone."""
+        volume, lightos_vol = self._manage_setup()
+        gone_id = str(uuid.uuid4())
+        lightos_vol['name'] = 'volume-%s' % gone_id
+        migrated = test_utils.create_volume(
+            self.ctxt, size=4, volume_type_id=volume.volume_type_id,
+            _name_id=gone_id)
+        self.addCleanup(db.volume_destroy, self.ctxt, migrated.id)
+
+        self._assert_manage_refused(
+            volume, {'source-id': lightos_vol['UUID']},
+            exception.ManageExistingAlreadyManaged, lightos_vol)
+
+    def test_manage_unmanage_and_manage_again(self):
+        volume, lightos_vol = self._manage_setup()
+        volume.update(self.driver.manage_existing(
+            volume, {'source-name': 'external-vol'}))
+        volume.save()
+        self.driver.unmanage(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+        again = test_utils.create_volume(
+            self.ctxt, size=0, volume_type_id=volume.volume_type_id,
+            status='managing')
+        self.addCleanup(db.volume_destroy, self.ctxt, again.id)
+        ref = {'source-name': 'volume-%s' % volume.id}
+
+        self.assertEqual(4, self.driver.manage_existing_get_size(again, ref))
+        self.driver.manage_existing(again, ref)
+
+        self.assertEqual('volume-%s' % again.id, lightos_vol['name'])
+
+    def _unmanageable_setup(self):
+        """A volume that manage would rename, regrow, close and re-QoS."""
+        volume, lightos_vol = self._manage_setup(
+            size=3 * self.GIB + 1,
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS},
+            qosPolicyUUID=self.SILVER_QOS,
+            IPAcl={'values': ['ALLOW_ANY']})
+        before = deepcopy(lightos_vol)
+        before.pop('ETag', None)
+        return volume, lightos_vol, before
+
+    def _assert_left_as_found(self, lightos_vol, before):
+        after = deepcopy(lightos_vol)
+        after.pop('ETag', None)
+        self.assertEqual(before, after)
+
+    def test_manage_existing_rename_rejected_by_the_cluster(self):
+        volume, lightos_vol, before = self._unmanageable_setup()
+        send_cmd = self.driver.cluster.send_cmd
+
+        def reject_rename(cmd, timeout, **kwargs):
+            if cmd == 'rename_volume':
+                return httpstatus.BAD_REQUEST, {'message': 'unknown field'}
+            return send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = reject_rename
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.manage_existing, volume,
+                          {'source-name': 'external-vol'})
+        self._assert_left_as_found(lightos_vol, before)
+
+    @mock.patch.object(lightos.time, 'sleep')
+    def test_manage_existing_rename_ignored_by_the_cluster(self, _sleep):
+        """A pre-3.16 cluster accepts newName and does nothing with it."""
+        volume, lightos_vol, before = self._unmanageable_setup()
+        self.driver.logical_op_timeout = 1
+        send_cmd = self.driver.cluster.send_cmd
+        renames = []
+
+        def ignore_rename(cmd, timeout, **kwargs):
+            if cmd == 'rename_volume':
+                renames.append(kwargs['new_name'])
+                return httpstatus.OK, lightos_vol
+            return send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = ignore_rename
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.manage_existing, volume,
+                          {'source-name': 'external-vol'})
+        self._assert_left_as_found(lightos_vol, before)
+        # The old name is put back in case the rename lands late.
+        self.assertEqual(['volume-%s' % volume.id, 'external-vol'], renames)
+
+    def test_manage_existing_restores_the_name_when_adopting_fails(self):
+        volume, lightos_vol, before = self._unmanageable_setup()
+        send_cmd = self.driver.cluster.send_cmd
+
+        def reject_qos(cmd, timeout, **kwargs):
+            if cmd == 'set_volume_qos_policy':
+                return httpstatus.BAD_REQUEST, {'message': 'no such policy'}
+            return send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = reject_qos
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.manage_existing, volume,
+                          {'source-name': 'external-vol'})
+        self.assertEqual('external-vol', lightos_vol['name'])
+        # Growing comes last, so it never happened.
+        self.assertEqual(before['size'], lightos_vol['size'])
+
+    def test_delete_after_failed_manage_leaves_the_cluster_alone(self):
+        """Deleting an error_managing volume must not destroy the data.
+
+        Even when a LightOS volume carries the name the driver would look
+        the Cinder volume up by.
+        """
+        volume, lightos_vol = self._manage_setup()
+        lightos_vol['name'] = 'volume-%s' % volume.id
+        volume.update({'status': 'error_managing_deleting'})
+        volume.save()
+
+        self.driver.delete_volume(volume)
+
+        self.assertEqual([lightos_vol],
+                         self.db.get_project('goose')['volumes'])
+
+    def test_unmanage_leaves_the_volume_on_the_cluster(self):
+        volume, lightos_vol = self._manage_setup()
+        volume.update(self.driver.manage_existing(
+            volume, {'source-name': 'external-vol'}))
+        volume.save()
+
+        with mock.patch.object(self.driver.cluster, 'send_cmd') as send_cmd:
+            self.driver.unmanage(volume)
+        send_cmd.assert_not_called()
+        self.assertEqual([lightos_vol],
+                         self.db.get_project('goose')['volumes'])
 
 
 class LightOSObfuscateCredentialTest(test.TestCase):

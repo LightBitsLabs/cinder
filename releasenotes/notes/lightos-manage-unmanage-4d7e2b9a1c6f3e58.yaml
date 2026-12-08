@@ -1,0 +1,13 @@
+---
+features:
+  - |
+    LightOS driver: added support for managing and unmanaging volumes.
+    An existing Lightbits volume, referred to by ``source-name`` or
+    ``source-id`` (its Lightbits UUID), is looked up in the project of the
+    volume type and renamed to the name Cinder gives the volume, so managing
+    a volume requires Lightbits 3.16 or newer. The driver refuses a volume
+    that is not ``Available``, is connected to a host, has an ACL other than
+    ``ALLOW_NONE``, or is already managed. When ``lightos_use_ipacl`` is
+    enabled the IP ACL of the volume is set to ``ALLOW_NONE``. Unmanaging
+    leaves the volume on the cluster unchanged. Managing snapshots is not
+    supported.
