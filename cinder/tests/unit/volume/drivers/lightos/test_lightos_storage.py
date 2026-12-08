@@ -26,6 +26,8 @@ from typing import Tuple
 from unittest import mock
 import uuid
 
+from oslo_utils import units
+
 from cinder import context
 from cinder.db import api as db
 from cinder import exception
@@ -185,6 +187,8 @@ class DBMock(object):
             volume["IPAcl"] = {'values': kwargs.get('ip_acl')}
         if kwargs.get("qos_policy", None):
             volume["qosPolicyUUID"] = kwargs["qos_policy"]
+        if kwargs.get("new_name", None):
+            volume["name"] = kwargs["new_name"]
         volume["ETag"] = get_vol_etag(volume)
         return httpstatus.OK, volume
 
@@ -370,6 +374,12 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                     kwargs["project_name"],
                     kwargs["volume_uuid"],
                     qos_policy=kwargs.get("qos_policy", None))
+            elif cmd == "rename_volume":
+                return self.db.update_volume_by_uuid(
+                    kwargs["project_name"],
+                    kwargs["volume_uuid"],
+                    new_name=kwargs["new_name"],
+                    etag=kwargs.get("etag", None))
             elif cmd == "create_snapshot":
                 snapshot = {
                     "project_name": kwargs.get("project_name", None),
@@ -1460,6 +1470,245 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
 
         self.driver.cluster.send_cmd = cluster_send_cmd
         self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def _foreign_volume(self, project_name='goose', **fields):
+        """A LightOS volume that Cinder did not create."""
+        volume = {
+            "project_name": project_name,
+            "name": "legacy",
+            "size": str(3 * units.Gi),
+            "acl": {'values': ['ALLOW_ANY']},
+            "IPAcl": {'values': ['ALLOW_ANY']},
+            "state": "Available",
+            "connectedHosts": [],
+            "qosPolicyUUID": None,
+        }
+        volume.update(fields)
+        volume["ETag"] = get_vol_etag(volume)
+        code, volume = self.db.create_volume(volume)
+        self.assertEqual(httpstatus.OK, code)
+        return volume
+
+    def _manage_setup(self, extra_specs=None, **fields):
+        self.driver.do_setup(None)
+        specs = {'lightos:project_name': 'goose'}
+        specs.update(extra_specs or {})
+        vol_type = test_utils.create_volume_type(
+            self.ctxt, self, extra_specs=specs, name='goose_type')
+        volume = test_utils.create_volume(self.ctxt, size=1,
+                                          volume_type_id=vol_type.id)
+        return volume, self._foreign_volume(**fields)
+
+    def test_manage_existing_by_name(self):
+        volume, lightos_volume = self._manage_setup()
+        ref = {'source-name': 'legacy'}
+
+        self.assertEqual(3, self.driver.manage_existing_get_size(volume, ref))
+        model_update = self.driver.manage_existing(volume, ref)
+
+        self.assertEqual(
+            {'provider_id': 'goose %s' % lightos_volume['UUID']},
+            model_update)
+        managed = self._lightos_volume('goose')
+        self.assertEqual(lightos_volume['UUID'], managed['UUID'])
+        self.assertEqual('volume-%s' % volume.id, managed['name'])
+        self.assertEqual({'values': ['ALLOW_NONE']}, managed['acl'])
+        self.assertEqual({'values': ['ALLOW_NONE']}, managed['IPAcl'])
+
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_by_id(self):
+        volume, lightos_volume = self._manage_setup()
+        ref = {'source-id': lightos_volume['UUID']}
+
+        self.assertEqual(3, self.driver.manage_existing_get_size(volume, ref))
+        self.driver.manage_existing(volume, ref)
+
+        self.assertEqual('volume-%s' % volume.id,
+                         self._lightos_volume('goose')['name'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_ipacl_disabled(self):
+        self.driver.configuration.lightos_use_ipacl = False
+        volume, _ = self._manage_setup()
+
+        self.driver.manage_existing(volume, {'source-name': 'legacy'})
+
+        self.assertEqual({'values': ['ALLOW_ANY']},
+                         self._lightos_volume('goose')['IPAcl'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_applies_the_qos_policy_of_the_type(self):
+        volume, _ = self._manage_setup(
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS})
+
+        self.driver.manage_existing(volume, {'source-name': 'legacy'})
+
+        self.assertEqual(self.GOLD_QOS,
+                         self._lightos_volume('goose')['qosPolicyUUID'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_get_size_rounds_up(self):
+        volume, _ = self._manage_setup(size=str(units.Gi + units.Gi // 2))
+
+        self.assertEqual(2, self.driver.manage_existing_get_size(
+            volume, {'source-name': 'legacy'}))
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_get_size_rejects_an_unreadable_size(self):
+        volume, _ = self._manage_setup(size='3 gib')
+
+        self.assertRaises(exception.ManageExistingInvalidReference,
+                          self.driver.manage_existing_get_size,
+                          volume, {'source-name': 'legacy'})
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_rejects_a_bad_reference(self):
+        volume, _ = self._manage_setup()
+
+        for ref in ({}, {'source-name': 'missing'},
+                    {'source-id': str(uuid.uuid4())}):
+            self.assertRaises(exception.ManageExistingInvalidReference,
+                              self.driver.manage_existing_get_size,
+                              volume, ref)
+            self.assertRaises(exception.ManageExistingInvalidReference,
+                              self.driver.manage_existing, volume, ref)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_looks_in_the_project_of_the_type(self):
+        volume, _ = self._manage_setup(project_name='fox')
+
+        self.assertRaises(exception.ManageExistingInvalidReference,
+                          self.driver.manage_existing,
+                          volume, {'source-name': 'legacy'})
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_rejects_an_unavailable_volume(self):
+        volume, _ = self._manage_setup(state='Updating')
+
+        self.assertRaises(exception.ManageExistingInvalidReference,
+                          self.driver.manage_existing,
+                          volume, {'source-name': 'legacy'})
+        self.assertEqual('legacy', self._lightos_volume('goose')['name'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_rejects_a_connected_volume(self):
+        volume, _ = self._manage_setup(connectedHosts=['nqn.host'])
+
+        self.assertRaises(exception.ManageExistingInvalidReference,
+                          self.driver.manage_existing,
+                          volume, {'source-name': 'legacy'})
+        self.assertEqual('legacy', self._lightos_volume('goose')['name'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_rejects_a_volume_cinder_manages(self):
+        volume, _ = self._manage_setup()
+        other = test_utils.create_volume(self.ctxt, size=1)
+        other_name = 'volume-%s' % other.id
+        self._foreign_volume(name=other_name)
+
+        self.assertRaises(exception.ManageExistingAlreadyManaged,
+                          self.driver.manage_existing,
+                          volume, {'source-name': other_name})
+        db.volume_destroy(self.ctxt, other.id)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_a_volume_cinder_unmanaged(self):
+        volume, _ = self._manage_setup()
+        stale_name = 'volume-%s' % uuid.uuid4()
+        self._foreign_volume(name=stale_name)
+
+        self.driver.manage_existing(volume, {'source-name': stale_name})
+
+        names = {v['name'] for v in self.db.get_project('goose')['volumes']}
+        self.assertEqual({'legacy', 'volume-%s' % volume.id}, names)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_is_retryable(self):
+        volume, lightos_volume = self._manage_setup()
+        self.driver.manage_existing(volume, {'source-name': 'legacy'})
+
+        model_update = self.driver.manage_existing(
+            volume, {'source-id': lightos_volume['UUID']})
+
+        self.assertEqual(
+            {'provider_id': 'goose %s' % lightos_volume['UUID']},
+            model_update)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_manage_existing_fails_when_the_cluster_rejects_the_rename(self):
+        volume, _ = self._manage_setup()
+        cluster_send_cmd = self.driver.cluster.send_cmd
+
+        def send_cmd_mock(cmd, **kwargs):
+            if cmd == 'rename_volume':
+                return (httpstatus.CONFLICT, {'message': 'name in use'})
+            return cluster_send_cmd(cmd, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.manage_existing,
+                          volume, {'source-name': 'legacy'})
+        self.assertEqual('legacy', self._lightos_volume('goose')['name'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    @mock.patch('time.sleep')
+    def test_manage_existing_fails_when_the_name_is_kept(self, _sleep):
+        """A cluster without rename may answer OK and keep the name."""
+        volume, _ = self._manage_setup(
+            extra_specs={'lightos:qos_policy': self.GOLD_QOS})
+        cluster_send_cmd = self.driver.cluster.send_cmd
+
+        def send_cmd_mock(cmd, **kwargs):
+            if cmd == 'rename_volume':
+                return (httpstatus.OK, {})
+            return cluster_send_cmd(cmd, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        self.driver.logical_op_timeout = 0.05
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.manage_existing,
+                          volume, {'source-name': 'legacy'})
+
+        untouched = self._lightos_volume('goose')
+        self.assertEqual('legacy', untouched['name'])
+        self.assertEqual({'values': ['ALLOW_ANY']}, untouched['acl'])
+        self.assertEqual({'values': ['ALLOW_ANY']}, untouched['IPAcl'])
+        self.assertIsNone(untouched['qosPolicyUUID'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_managed_volume_attaches_extends_and_deletes(self):
+        InitialConnectorMock.nqn = FAKE_CLIENT_HOSTNQN
+        InitialConnectorMock.found_discovery_client = True
+        InitialConnectorMock.host_ips = FAKE_HOST_IPS
+        volume, lightos_volume = self._manage_setup()
+        volume.update(self.driver.manage_existing(
+            volume, {'source-name': 'legacy'}))
+
+        props = self.driver.initialize_connection(volume,
+                                                  get_connector_properties())
+        self.assertEqual(lightos_volume['UUID'], props['data']['uuid'])
+        self.assertEqual({'values': [FAKE_CLIENT_HOSTNQN]},
+                         self._lightos_volume('goose')['acl'])
+        self.driver.terminate_connection(volume, get_connector_properties())
+        self.driver.extend_volume(volume, 4)
+        self.assertEqual('4 gib', self._lightos_volume('goose')['size'])
+
+        self.driver.delete_volume(volume)
+        self.assertEqual([], self.db.get_project('goose')['volumes'])
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_unmanage_leaves_the_lightos_volume(self):
+        volume, lightos_volume = self._manage_setup()
+        volume.update(self.driver.manage_existing(
+            volume, {'source-name': 'legacy'}))
+
+        self.driver.unmanage(volume)
+
+        kept = self._lightos_volume('goose')
+        self.assertEqual(lightos_volume['UUID'], kept['UUID'])
+        self.assertEqual('volume-%s' % volume.id, kept['name'])
         db.volume_destroy(self.ctxt, volume.id)
 
     def test_get_volume_stats(self):

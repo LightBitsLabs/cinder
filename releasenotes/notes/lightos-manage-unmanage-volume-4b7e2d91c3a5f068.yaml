@@ -1,0 +1,11 @@
+---
+features:
+  - |
+    LightOS driver: added support for managing and unmanaging volumes.
+    An existing LightOS volume is referenced by ``source-name`` or
+    ``source-id`` (its LightOS UUID) and looked up in the LightOS project of
+    the volume type it is managed into. It must be Available and not
+    connected to any host. Managing renames it to the Cinder volume name,
+    resets its ACL to that of a new volume and applies the QoS policy of the
+    volume type. Renaming requires Lightbits 3.16 or later. Unmanaging
+    leaves the LightOS volume on the cluster under its Cinder name.

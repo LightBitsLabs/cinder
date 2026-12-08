@@ -28,6 +28,7 @@ Supported operations
 - Active active deployment support
 - Volume retype (in place for a QoS policy change, host assisted otherwise)
 - Multi Tenancy support
+- Manage and unmanage volume (requires Lightbits 3.16 or later)
 
 Lightbits OpenStack Driver Components
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
