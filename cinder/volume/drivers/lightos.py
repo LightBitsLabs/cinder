@@ -43,6 +43,7 @@ LOG = logging.getLogger(__name__)
 ENABLE_TRACE = True
 LIGHTOS_DEFAULT_PROJECT_NAME = "default"
 LIGHTOS_QOS_POLICY_SPEC = "lightos:qos_policy"
+LIGHTOS_QOS_POLICY_NAME_SPEC = "lightos:qos_policy_name"
 
 lightos_opts = [
     cfg.ListOpt('lightos_api_address',
@@ -99,6 +100,11 @@ CONF.register_opts(lightos_opts, group=config.SHARED_CONF_GROUP)
 BLOCK_SIZE = 8
 LIGHTOS = "LIGHTOS"
 INTERM_SNAPSHOT_PREFIX = "for_clone_"
+LIGHTOS_DISCOVERY_PORT = 8009
+# How long an attach waits for ICM to list a cluster, in seconds. ICM lists
+# each cluster every 30 seconds by default, and Cinder's API waits 60 seconds
+# (rpc_response_timeout) for the whole attach.
+ICM_CLUSTER_INFO_WAIT = 45
 STOP_LIGHTOS_CMD_FOR_RETURN_STATUS_LIST = (httpstatus.OK,
                                            httpstatus.BAD_REQUEST,
                                            httpstatus.UNAUTHORIZED,
@@ -140,6 +146,11 @@ class LightOSConnection(object):
         # a single API call must have been answered in this time if the API
         # service/network were up
         self.api_timeout = self.conf.lightos_api_service_timeout
+        # True when the API endpoint is an ICM service that fronts several
+        # LightOS clusters. Each cluster is its own NVMe subsystem, so the
+        # connection details are then read per volume and subsystemNQN and
+        # targets stay empty.
+        self.icm = False
 
     def _init_api_servers(self) -> Dict[int, Dict]:
         # And verify that port is in range
@@ -172,6 +183,15 @@ class LightOSConnection(object):
 
             'get_cluster': ('GET',
                             '/api/v2/cluster', {}),
+
+            # served by a cluster and by ICM: what the API endpoint is
+            'get_version': ('GET',
+                            '/api/v2/version', {}),
+
+            # ICM only: one of the clusters it fronts
+            'get_icm_cluster': ('GET',
+                                '/api/v2/clusterinfo?clusterId=%s' %
+                                kwargs.get("cluster_id"), {}),
 
             # node operations
             'get_node': ('GET',
@@ -233,8 +253,6 @@ class LightOSConnection(object):
                                           kwargs.get("volume_uuid")),
                                       {
                                           'UUID': kwargs.get('volume_uuid'),
-                                          'qosPolicyUUID': kwargs.get(
-                                              'qos_policy'),
                                       }),
 
             # snapshots operations
@@ -286,9 +304,14 @@ class LightOSConnection(object):
                                          kwargs.get("snapshot_name")),
                                      {})
         }
-        if kwargs.get("qos_policy", None) is not None:
-            lightos_commands['create_volume'][2]['qosPolicyUUID'] = \
-                str(kwargs.get("qos_policy"))
+        # the API takes the policy by UUID or by name, never both
+        for qos_cmd in ('create_volume', 'set_volume_qos_policy'):
+            if kwargs.get("qos_policy_name"):
+                lightos_commands[qos_cmd][2]['qosPolicyName'] = \
+                    str(kwargs.get("qos_policy_name"))
+            elif kwargs.get("qos_policy") is not None:
+                lightos_commands[qos_cmd][2]['qosPolicyUUID'] = \
+                    str(kwargs.get("qos_policy"))
         if cmd not in lightos_commands:
             raise exception.UnknownCmd(cmd=cmd)
         else:
@@ -344,6 +367,7 @@ class LightOSConnection(object):
         """Send command to any LightOS REST API server."""
         start_idx = self._cur_api_server_idx
         stop = time.time() + timeout
+        retry_delay = 1
         while time.time() <= stop:
             server = self.apiservers[self._cur_api_server_idx]
             host = server['api_address']
@@ -361,6 +385,10 @@ class LightOSConnection(object):
             if (self._cur_api_server_idx ==
                     start_idx and len(self.apiservers) > 1):
                 break
+            if len(self.apiservers) == 1:
+                # the only API server did not answer: do not spin on it
+                time.sleep(min(retry_delay, max(stop - time.time(), 0)))
+                retry_delay = min(retry_delay * 2, 8)
 
         raise exception.VolumeDriverException(
             message="Could not get a response from any API server")
@@ -629,16 +657,20 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         return lightos_volname
 
     @staticmethod
-    def _create_provider_id_string(project_name, lightos_uuid=None):
+    def _create_provider_id_string(project_name, lightos_uuid=None,
+                                   cluster_id=None):
         """Build the provider_id addressing a volume on the cluster.
 
         The UUID is optional. A provider_id carrying only a project still
-        addresses the volume, the UUID is then resolved by name.
+        addresses the volume, the UUID is then resolved by name. Behind ICM
+        the cluster that holds the volume follows the UUID.
         """
         if not lightos_uuid:
             return project_name
+        if not cluster_id:
+            return "%s %s" % (project_name, lightos_uuid)
 
-        return "%s %s" % (project_name, lightos_uuid)
+        return "%s %s %s" % (project_name, lightos_uuid, cluster_id)
 
     @staticmethod
     def _parse_provider_id(provider_id):
@@ -649,12 +681,22 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         fields = provider_id.split(' ')
         if len(fields) == 1:
             return fields[0], None
-        elif len(fields) == 2:
+        elif len(fields) in (2, 3):
             return fields[0], fields[1]
 
         LOG.warning("Ignoring malformed LightOS provider_id %s", provider_id)
 
         return None, None
+
+    @staticmethod
+    def _parse_provider_cluster_id(provider_id):
+        """Return the cluster recorded in provider_id, None if there is none.
+
+        Only a volume created behind ICM carries one.
+        """
+        fields = (provider_id or '').split(' ')
+
+        return fields[2] if len(fields) == 3 else None
 
     def _get_volume_type_project_name(self, volume):
         """Return the project requested by the volume type of this volume.
@@ -768,7 +810,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         if not volume.volume_type:
             return (default_compression, num_replicas,
-                    LIGHTOS_DEFAULT_PROJECT_NAME)
+                    LIGHTOS_DEFAULT_PROJECT_NAME, None, None)
 
         specs = getattr(volume.volume_type, 'extra_specs', {})
         type_compression = specs.get('compression', default_compression)
@@ -776,10 +818,33 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                                              default_compression)
         num_replicas = str(specs.get('lightos:num_replicas', num_replicas))
         qos_policy = specs.get(LIGHTOS_QOS_POLICY_SPEC, None)
+        qos_policy_name = specs.get(LIGHTOS_QOS_POLICY_NAME_SPEC, None)
+        self._check_qos_policy(qos_policy, qos_policy_name)
         project_name = specs.get(
             'lightos:project_name',
             LIGHTOS_DEFAULT_PROJECT_NAME)
-        return (compression, num_replicas, project_name, qos_policy)
+        return (compression, num_replicas, project_name, qos_policy,
+                qos_policy_name)
+
+    def _check_qos_policy(self, qos_policy, qos_policy_name):
+        """Reject a QoS policy the API endpoint cannot apply.
+
+        A policy UUID belongs to one cluster. Behind ICM the volume may be
+        placed on any cluster, so there the policy is given by name, and a
+        policy of that name must exist on every cluster.
+        """
+        if qos_policy and qos_policy_name:
+            msg = _('LIGHTOS: a volume type sets either %(uuid)s or'
+                    ' %(name)s, not both') % dict(
+                        uuid=LIGHTOS_QOS_POLICY_SPEC,
+                        name=LIGHTOS_QOS_POLICY_NAME_SPEC)
+            raise exception.InvalidInput(reason=msg)
+        if qos_policy and self.cluster.icm:
+            msg = _('LIGHTOS: behind ICM a QoS policy is given by name, in'
+                    ' %(name)s: the UUID in %(uuid)s exists on one cluster'
+                    ' only') % dict(name=LIGHTOS_QOS_POLICY_NAME_SPEC,
+                                    uuid=LIGHTOS_QOS_POLICY_SPEC)
+            raise exception.InvalidInput(reason=msg)
 
     def _create_new_lightos_volume(self,
                                    os_volume,
@@ -787,7 +852,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                                    lightos_name,
                                    src_snapshot_lightos_name=None):
         """Create a new LightOS volume for this openstack volume."""
-        (compression, num_replicas, _, qos_policy) = \
+        (compression, num_replicas, _, qos_policy, qos_policy_name) = \
             self._get_volume_specs(os_volume)
         vol_ipAcl = ['ALLOW_NONE'] if self.use_ip_acl() else ['ALLOW_ANY']
         return self.cluster.send_cmd(
@@ -801,7 +866,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             src_snapshot_name=src_snapshot_lightos_name,
             acl=['ALLOW_NONE'],
             ip_acl=vol_ipAcl,
-            qos_policy=qos_policy)
+            qos_policy=qos_policy,
+            qos_policy_name=qos_policy_name)
 
     def _get_lightos_uuid(self, project_name, volume):
         """Return the LightOS UUID of a volume, by name if not recorded."""
@@ -844,6 +910,34 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         return self._create_volume(volume,
                                    src_snapshot_lightos_name=snapshotname)
 
+    def _lookup_volume_to_create(self, project_name, lightos_name):
+        """Look a volume up by name before it is created.
+
+        ICM answers 503 until it has listed every cluster it fronts: until
+        then it cannot tell that the name is free, and creating it could
+        place a second volume of that name on another cluster. Wait a while
+        for a firm answer; the last answer is returned either way.
+        """
+        end = time.time() + self.configuration.lightos_api_service_timeout
+        delay = 1
+        while True:
+            status_code, resp = self._get_lightos_volume(
+                project_name, timeout=self.logical_op_timeout,
+                vol_name=lightos_name)
+            if (not self.cluster.icm or
+                    status_code != httpstatus.SERVICE_UNAVAILABLE):
+                return status_code, resp
+            if time.time() >= end:
+                LOG.warning('LIGHTOS: ICM could not tell whether volume %s'
+                            ' project %s exists, creating it',
+                            lightos_name, project_name)
+                return status_code, resp
+            LOG.debug('LIGHTOS: ICM answered 503 for volume %s project %s,'
+                      ' it has not listed every cluster yet', lightos_name,
+                      project_name)
+            time.sleep(delay)
+            delay = min(delay * 2, 5)
+
     def _create_volume(self, volume, src_snapshot_lightos_name):
         lightos_name = self._lightos_volname(volume)
         # The volume type says where to create the volume. Do not trust an
@@ -860,16 +954,26 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         # openstack to retry the call, it's highly unlikely that we created
         # it but it does not show up yet, so assume that if it does not show
         # up, it was never created
-        status_code, resp = self._get_lightos_volume(project_name,
-                                                     timeout=self.
-                                                     logical_op_timeout,
-                                                     vol_name=lightos_name)
-        if status_code == httpstatus.NOT_FOUND:
+        status_code, resp = self._lookup_volume_to_create(project_name,
+                                                          lightos_name)
+        # A 503 from ICM that outlasted the wait: a cluster stays unlisted,
+        # and must not block every create. ICM refuses a create of a name it
+        # knows, so go on to create.
+        not_known = (httpstatus.NOT_FOUND, httpstatus.SERVICE_UNAVAILABLE) \
+            if self.cluster.icm else (httpstatus.NOT_FOUND,)
+        if status_code in not_known:
             status_code, resp = self._create_new_lightos_volume(
                 os_volume=volume,
                 project_name=project_name,
                 lightos_name=lightos_name,
                 src_snapshot_lightos_name=src_snapshot_lightos_name)
+            if self.cluster.icm and status_code == httpstatus.CONFLICT:
+                # The name is on a cluster ICM had not listed when it
+                # answered the lookup: an earlier invocation created it.
+                LOG.info('LIGHTOS: ICM already holds volume %s project %s,'
+                         ' looking it up again', lightos_name, project_name)
+                status_code, resp = self._lookup_volume_to_create(
+                    project_name, lightos_name)
 
         if status_code in (httpstatus.OK, httpstatus.CREATED):
             lightos_uuid = resp['UUID']
@@ -888,8 +992,13 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                 # Record where the volume lives, so later operations do not
                 # have to derive the project from the volume type or look the
                 # UUID up by name.
+                cluster_id = None
+                if self.cluster.icm:
+                    cluster_id = resp.get('clusterId') or \
+                        self._lookup_icm_cluster_id(project_name,
+                                                    lightos_uuid)
                 return {'provider_id': self._create_provider_id_string(
-                    project_name, lightos_uuid)}
+                    project_name, lightos_uuid, cluster_id)}
 
             # if volume was created in failed state we should clean it up
             LOG.warning(
@@ -909,6 +1018,9 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             "Did not succeed creating LightOS volume with UUID %(uuid)s"
             " status_code %(code)s last state %(state)s" %
             dict(uuid=lightos_uuid, code=status_code, state=vol_state))
+        if (status_code not in (httpstatus.OK, httpstatus.CREATED) and
+                isinstance(resp, dict) and resp.get('message')):
+            msg += ' reason: %s' % resp['message']
         msg = _(msg)
         raise exception.VolumeBackendAPIException(message=msg)
 
@@ -1078,18 +1190,21 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         return {key: values for key, values in (specs or {}).items()
                 if values[0] != values[1]}
 
-    def _set_lightos_qos_policy(self, project_name, lightos_uuid, qos_policy):
+    def _set_lightos_qos_policy(self, project_name, lightos_uuid,
+                                qos_policy=None, qos_policy_name=None):
         status_code, resp = self.cluster.send_cmd(
             cmd='set_volume_qos_policy',
             project_name=project_name,
             timeout=self.logical_op_timeout,
             volume_uuid=lightos_uuid,
-            qos_policy=qos_policy)
+            qos_policy=qos_policy,
+            qos_policy_name=qos_policy_name)
         if status_code != httpstatus.OK:
             msg = ('Failed to set QoS policy %(policy)s on LightOS volume'
                    ' %(uuid)s project %(project)s status %(code)s'
                    ' response %(resp)s' % dict(
-                       policy=qos_policy, uuid=lightos_uuid,
+                       policy=qos_policy_name or qos_policy,
+                       uuid=lightos_uuid,
                        project=project_name, code=status_code, resp=resp))
             raise exception.VolumeBackendAPIException(message=msg)
 
@@ -1100,7 +1215,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             msg = ('LightOS volume %(uuid)s project %(project)s is %(state)s'
                    ' after setting QoS policy %(policy)s' % dict(
                        uuid=lightos_uuid, project=project_name, state=state,
-                       policy=qos_policy))
+                       policy=qos_policy_name or qos_policy))
             raise exception.VolumeBackendAPIException(message=msg)
 
     def retype(self, context, volume, new_type, diff, host):
@@ -1129,7 +1244,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         # Specs are compared textually: one that is semantically unchanged
         # but spelled differently (an explicit default project vs none)
         # falls back to migration. Safe, at worst slower.
-        placement_specs = sorted(set(changed) - {LIGHTOS_QOS_POLICY_SPEC})
+        qos_specs = {LIGHTOS_QOS_POLICY_SPEC, LIGHTOS_QOS_POLICY_NAME_SPEC}
+        placement_specs = sorted(set(changed) - qos_specs)
         if placement_specs:
             LOG.debug("LIGHTOS falling back to standard retype of volume"
                       " %s: an in-place retype is available only when the"
@@ -1137,8 +1253,13 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                       volume.id, placement_specs)
             return False
 
-        qos_policy = changed[LIGHTOS_QOS_POLICY_SPEC][1]
-        if not qos_policy:
+        # A type moving from one spec to the other changes both: the one it
+        # drops reads None here, the one it sets carries the new policy.
+        new_specs = (new_type or {}).get('extra_specs') or {}
+        qos_policy = new_specs.get(LIGHTOS_QOS_POLICY_SPEC)
+        qos_policy_name = new_specs.get(LIGHTOS_QOS_POLICY_NAME_SPEC)
+        self._check_qos_policy(qos_policy, qos_policy_name)
+        if not (qos_policy or qos_policy_name):
             # The volume would have to fall back to its project's default
             # policy, which the volume update API does not express.
             LOG.debug("LIGHTOS cannot drop the QoS policy of volume %s in"
@@ -1147,9 +1268,11 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         project_name = self._get_lightos_project_name(volume)
         lightos_uuid = self._get_lightos_uuid(project_name, volume)
-        self._set_lightos_qos_policy(project_name, lightos_uuid, qos_policy)
+        self._set_lightos_qos_policy(project_name, lightos_uuid,
+                                     qos_policy=qos_policy,
+                                     qos_policy_name=qos_policy_name)
         LOG.info("LIGHTOS set QoS policy %s on volume %s project %s",
-                 qos_policy, volume.id, project_name)
+                 qos_policy_name or qos_policy, volume.id, project_name)
 
         return True
 
@@ -1161,7 +1284,8 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
     def check_for_setup_error(self):
         subsysnqn = self.cluster.subsystemNQN
-        if not subsysnqn:
+        # behind ICM the subsystem is read per volume, at attach
+        if not subsysnqn and not self.cluster.icm:
             msg = ('LIGHTOS: Cinder driver requires the'
                    ' LightOS cluster subsysnqn')
             raise exception.VolumeBackendAPIException(message=msg)
@@ -1222,7 +1346,41 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             status_code, nodes_info)
         raise exception.VolumeBackendAPIException(message=_(msg))
 
+    def _api_is_icm(self):
+        """Tell whether the API endpoint is an ICM service.
+
+        Both a LightOS cluster and ICM answer GET /api/v2/version. ICM names
+        itself in serviceType; a cluster names itself a cluster or, before
+        it had the field, leaves it out. A cluster from before the call
+        answers 404.
+        """
+        status_code, info = self.cluster.send_cmd(
+            cmd='get_version', timeout=self.logical_op_timeout)
+        if status_code == httpstatus.UNAUTHORIZED:
+            msg = f'LIGHTOS: failed to connect to cluster. code: {status_code}'
+            raise exception.InvalidAuthKey(message=_(msg))
+        if status_code == httpstatus.OK and isinstance(info, dict):
+            return str(info.get('serviceType', '')).upper() == 'ICM'
+        if status_code in (httpstatus.NOT_FOUND,
+                           httpstatus.METHOD_NOT_ALLOWED):
+            # ICM always serves the version call: a server that does not
+            # know it is a cluster from before the call was added.
+            LOG.info('LIGHTOS: the API endpoint does not serve the version'
+                     ' call, code: %s; taking it for a cluster', status_code)
+            return False
+        # No answer to read: an ICM that is overloaded or starting must not
+        # be taken for a cluster. Failing setup has the volume manager retry.
+        msg = ('LIGHTOS: could not tell whether the API endpoint is a cluster'
+               ' or an ICM service, code: %s' % status_code)
+        raise exception.VolumeBackendAPIException(message=_(msg))
+
     def do_setup(self, context):
+
+        self.cluster.icm = self._api_is_icm()
+        if self.cluster.icm:
+            LOG.info("The LightOS API endpoint is an ICM service: connection"
+                     " details are read from the cluster of each volume")
+            return
 
         self.get_cluster_info()
         nodes_info = self.wait_for_lightos_cluster()
@@ -1346,13 +1504,157 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         return self._stats
 
+    def _lookup_icm_cluster_id(self, project_name, lightos_uuid):
+        """Ask ICM which cluster holds a volume, None if it does not say."""
+        status_code, data = self._get_lightos_volume(
+            project_name, timeout=self.logical_op_timeout,
+            vol_uuid=lightos_uuid)
+        if status_code != httpstatus.OK or not isinstance(data, dict):
+            return None
+
+        return data.get('clusterId') or None
+
+    @staticmethod
+    def _parse_discovery_endpoint(endpoint):
+        """Split a discovery endpoint ICM reports into (host, port).
+
+        An IPv6 address that carries a port is bracketed, '[fd00::1]:8009'.
+        An unbracketed address with more than one colon is taken whole as an
+        IPv6 address on the default discovery port.
+        """
+        try:
+            host, port = netutils.parse_host_port(
+                str(endpoint).strip(), default_port=LIGHTOS_DISCOVERY_PORT)
+        except ValueError:
+            host = port = None
+        if not host or not port or not 0 < port < 65536:
+            msg = ('LIGHTOS: ICM reported a malformed discovery endpoint'
+                   ' %s' % endpoint)
+            raise exception.VolumeBackendAPIException(message=_(msg))
+
+        return host, port
+
+    def _get_icm_cluster_details(self, cluster_id, wait_until):
+        """The cluster ICM reports, None if it cannot be connected to.
+
+        ICM answers 503 for a cluster it has not listed yet, as after its
+        restart: ask again until wait_until.
+        """
+        delay = 1
+        while True:
+            status_code, cluster = self.cluster.send_cmd(
+                cmd='get_icm_cluster', timeout=self.logical_op_timeout,
+                cluster_id=cluster_id)
+            if (status_code != httpstatus.SERVICE_UNAVAILABLE or
+                    time.time() + delay > wait_until):
+                break
+            LOG.debug('LIGHTOS: ICM answered 503 for cluster %s, it has not'
+                      ' listed it yet', cluster_id)
+            time.sleep(delay)
+            delay = min(delay * 2, 5)
+
+        if (status_code != httpstatus.OK or not isinstance(cluster, dict) or
+                not cluster.get('subsystemNQN') or
+                not cluster.get('discoveryEndpoints')):
+            LOG.warning('LIGHTOS: ICM did not give the connection details of'
+                        ' cluster %s, code: %s, answer: %s', cluster_id,
+                        status_code, cluster)
+            return None
+
+        return cluster
+
+    def _get_icm_connection_properties(self, project_name, volume):
+        """Connection details of a volume behind ICM.
+
+        Each cluster behind ICM is its own NVMe subsystem with its own
+        discovery endpoints, so they are read from the cluster recorded in
+        provider_id. A volume recorded without one, or with one ICM does not
+        answer for, is looked up.
+
+        :returns: tuple (connection properties, id of the cluster that holds
+                  the volume)
+        """
+        lightos_uuid = self._get_lightos_uuid(project_name, volume)
+        recorded_id = self._parse_provider_cluster_id(
+            volume.get('provider_id'))
+
+        # One wait for the whole call: Cinder's API waits for it.
+        wait_until = time.time() + ICM_CLUSTER_INFO_WAIT
+        cluster_id = recorded_id
+        cluster = self._get_icm_cluster_details(recorded_id, wait_until) \
+            if recorded_id else None
+        if cluster is None:
+            # The volume may have moved, or its cluster be registered again
+            # under a new id: ask ICM where it is now.
+            cluster_id = self._lookup_icm_cluster_id(project_name,
+                                                     lightos_uuid)
+            if not cluster_id:
+                msg = ('LIGHTOS: ICM does not name the cluster that holds'
+                       ' volume %s' % lightos_uuid)
+                raise exception.VolumeBackendAPIException(message=_(msg))
+            if cluster_id != recorded_id:
+                cluster = self._get_icm_cluster_details(cluster_id,
+                                                        wait_until)
+        if cluster is None:
+            msg = ('LIGHTOS: could not get the connection details of cluster'
+                   ' %s, which holds volume %s, from ICM' %
+                   (cluster_id, lightos_uuid))
+            raise exception.VolumeBackendAPIException(message=_(msg))
+
+        lightos_targets = {}
+        for endpoint in cluster['discoveryEndpoints']:
+            host, port = self._parse_discovery_endpoint(endpoint)
+            # Keyed by host and port: two discovery services may share a
+            # host.
+            lightos_targets[self.cluster._format_endpoint(host, port)] = {
+                'target_portal': host,
+                'target_port': port,
+                'transport_type': 'tcp'}
+
+        return ({'lightos_nodes': lightos_targets,
+                 'uuid': lightos_uuid,
+                 'subsysnqn': cluster['subsystemNQN']},
+                cluster_id)
+
+    def _record_icm_cluster(self, project_name, volume, cluster_id):
+        """Record in provider_id the cluster that holds the volume.
+
+        Spares the lookup at the next attach. Not recording it only costs
+        that lookup, so a failure here does not fail the attach.
+        """
+        provider_id = volume.get('provider_id')
+        if self._parse_provider_cluster_id(provider_id) == cluster_id:
+            return
+
+        _, lightos_uuid = self._parse_provider_id(provider_id)
+        if not lightos_uuid:
+            return
+        new_provider_id = self._create_provider_id_string(
+            project_name, lightos_uuid, cluster_id)
+        try:
+            volume.update({'provider_id': new_provider_id})
+            volume.save()
+        except Exception:
+            LOG.warning('LIGHTOS: could not record cluster %s in the'
+                        ' provider_id of volume %s', cluster_id,
+                        volume.get('id'), exc_info=True)
+            return
+        LOG.info('LIGHTOS: volume %s is on cluster %s, provider_id is now'
+                 ' %s', volume.get('id'), cluster_id, new_provider_id)
+
     def _get_connection_properties(self, project_name, volume):
+        if self.cluster.icm:
+            props, cluster_id = self._get_icm_connection_properties(
+                project_name, volume)
+            self._record_icm_cluster(project_name, volume, cluster_id)
+            return props
+
         lightos_targets = {}
         for target in self.cluster.targets.values():
             properties = dict()
             ep = urlparse('//' + target['nvmeEndpoint'])
             properties['target_portal'] = ep.hostname
-            properties['target_port'] = 8009  # spec specified discovery port
+            properties['target_port'] = LIGHTOS_DISCOVERY_PORT
             properties['transport_type'] = 'tcp'
             lightos_targets[ep.hostname] = properties
 
@@ -1864,6 +2166,10 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         lightos_volname = self._lightos_volname(volume)
         project_name = self._get_lightos_project_name(volume)
+        # Read the connection details before granting the host access: an
+        # attach that fails is not followed by terminate_connection, so an
+        # ACL added before a failure would be left behind.
+        props = self._get_connection_properties(project_name, volume)
         success = self.add_volume_acl(project_name, volume, hostnqn, host_ips)
         if not success or not self._wait_for_volume_acl(
                 project_name, lightos_volname, hostnqn, True):
@@ -1871,7 +2177,6 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                    ' %s, aborting' % (hostnqn, lightos_volname))
             raise exception.VolumeBackendAPIException(message=_(msg))
 
-        props = self._get_connection_properties(project_name, volume)
         return {'driver_volume_type': ('lightos'), 'data': props}
 
     def terminate_connection(self, volume, connector, **kwargs):
@@ -1944,6 +2249,17 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             _(
                 "Specifies the Lightbits volume QoS policy UUID to use for \
                 the LightOS volume."),
+            "string",
+            default=None)
+        self._set_property(
+            properties,
+            LIGHTOS_QOS_POLICY_NAME_SPEC,
+            "Lightbits volume QoS policy name",
+            _(
+                "Specifies the Lightbits volume QoS policy by name. Use it \
+                in place of lightos:qos_policy when the API endpoint is an \
+                ICM service: a policy of this name must exist on every \
+                cluster."),
             "string",
             default=None)
 
