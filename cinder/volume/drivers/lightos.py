@@ -42,6 +42,7 @@ from cinder import objects
 from cinder import utils
 from cinder.volume import configuration as config
 from cinder.volume import driver
+from cinder.volume import volume_types
 from cinder.volume import volume_utils
 
 
@@ -1148,23 +1149,36 @@ class LightOSVolumeDriver(driver.VolumeDriver):
         return lightos_vol
 
     @staticmethod
-    def _is_managed_backend_name(lightos_name, volume):
-        """Whether another Cinder volume already owns this LightOS name.
+    def _owning_cinder_volume_id(lightos_name):
+        """Return the id of the Cinder volume owning this LightOS name.
 
         A migrated volume keeps the name of the volume it was migrated
-        through, so match its name_id as well as the volume id. The volume
-        being managed may own the name already: a retried manage renamed it.
+        through, so match its name_id as well as the volume id.
+        """
+        name_id = volume_utils.extract_id_from_volume_name(lightos_name or '')
+        if not name_id:
+            return None
+
+        if volume_utils.check_already_managed_volume(name_id):
+            return name_id
+
+        owners = objects.VolumeList.get_all(
+            context.get_admin_context(), limit=1,
+            filters={'_name_id': name_id})
+        return owners[0].id if owners else None
+
+    @classmethod
+    def _is_managed_backend_name(cls, lightos_name, volume):
+        """Whether another Cinder volume already owns this LightOS name.
+
+        The volume being managed may own the name already: a retried manage
+        renamed it.
         """
         name_id = volume_utils.extract_id_from_volume_name(lightos_name or '')
         if not name_id or name_id == volume.name_id:
             return False
 
-        if volume_utils.check_already_managed_volume(name_id):
-            return True
-
-        return bool(objects.VolumeList.get_all(
-            context.get_admin_context(), limit=1,
-            filters={'_name_id': name_id}))
+        return bool(cls._owning_cinder_volume_id(lightos_name))
 
     def _check_manageable(self, volume, existing_ref, lightos_vol):
         """Refuse a LightOS volume Cinder cannot safely take over."""
@@ -1174,39 +1188,52 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             raise exception.ManageExistingAlreadyManaged(
                 volume_ref=lightos_name)
 
-        def refuse(reason):
+        reason, size = self._unmanageable_reason(lightos_vol)
+        if reason:
             raise exception.ManageExistingInvalidReference(
                 existing_ref=existing_ref, reason=reason)
 
+        return size
+
+    @staticmethod
+    def _unmanageable_reason(lightos_vol):
+        """Say why Cinder cannot take over this LightOS volume as it is.
+
+        :returns: tuple (reason or None, size in bytes or 0 if unreadable)
+        """
+        lightos_name = lightos_vol.get('name')
+        try:
+            size = max(int(lightos_vol.get('size')), 0)
+        except (TypeError, ValueError):
+            size = 0
+
         state = lightos_vol.get('state')
         if state != 'Available':
-            refuse(_('LightOS volume %(name)s is %(state)s, it must be'
-                     ' Available.') % dict(name=lightos_name, state=state))
+            return (_('LightOS volume %(name)s is %(state)s, it must be'
+                      ' Available.') % dict(name=lightos_name, state=state),
+                    size)
 
         connected = lightos_vol.get('connectedHosts') or []
         if connected:
-            refuse(_('LightOS volume %(name)s is connected to %(hosts)s.'
-                     ' Disconnect it first.') %
-                   dict(name=lightos_name, hosts=connected))
+            return (_('LightOS volume %(name)s is connected to %(hosts)s.'
+                      ' Disconnect it first.') %
+                    dict(name=lightos_name, hosts=connected), size)
 
         # Cinder only ever adds and removes the hosts it attaches. A host
         # already on the ACL would keep its access to the volume behind
         # Cinder's back, so the ACL has to start out empty.
         acl = (lightos_vol.get('acl') or {}).get('values') or []
         if acl != ['ALLOW_NONE']:
-            refuse(_('LightOS volume %(name)s has ACL %(acl)s. Set it to'
-                     ' ALLOW_NONE first.') % dict(name=lightos_name, acl=acl))
+            return (_('LightOS volume %(name)s has ACL %(acl)s. Set it to'
+                      ' ALLOW_NONE first.') % dict(name=lightos_name, acl=acl),
+                    size)
 
-        try:
-            size = int(lightos_vol.get('size'))
-        except (TypeError, ValueError):
-            size = 0
-        if size <= 0:
-            refuse(_('LightOS volume %(name)s reports an invalid size'
-                     ' %(size)s.') %
-                   dict(name=lightos_name, size=lightos_vol.get('size')))
+        if not size:
+            return (_('LightOS volume %(name)s reports an invalid size'
+                      ' %(size)s.') %
+                    dict(name=lightos_name, size=lightos_vol.get('size')), 0)
 
-        return size
+        return None, size
 
     def _get_manageable_lightos_volume(self, volume, existing_ref):
         """Look up and vet the volume to manage, touching nothing.
@@ -1421,6 +1448,101 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             LOG.error("Failed to restore the name %s of LightOS volume %s:"
                       " status %s response %s", old_name, lightos_uuid,
                       status, resp)
+
+    def _manageable_project_names(self):
+        """Return the projects this backend's volume types name.
+
+        A type without a volume_backend_name can land on any backend, so it
+        counts too.
+        """
+        backend_name = (self.configuration.safe_get('volume_backend_name') or
+                        self.__class__.__name__)
+        projects = set()
+        vol_types = volume_types.get_all_types(context.get_admin_context())
+        for vol_type in vol_types.values():
+            specs = vol_type.get('extra_specs') or {}
+            if specs.get('volume_backend_name') in (None, backend_name):
+                projects.add(specs.get('lightos:project_name',
+                                       LIGHTOS_DEFAULT_PROJECT_NAME))
+        return projects
+
+    def _list_lightos_volumes(self, project_name):
+        """Return the volumes of a project; [] if it is not there to list.
+
+        A project that is missing or that this cluster user cannot see holds
+        nothing the driver could manage. Any other failure raises: a partial
+        list would hide volumes.
+        """
+        status, resp = self.cluster.send_cmd(
+            cmd='list_volumes', timeout=self.logical_op_timeout,
+            project_name=project_name)
+        if status in (httpstatus.NOT_FOUND, httpstatus.FORBIDDEN):
+            LOG.warning("Not listing LightOS project %(project)s for"
+                        " manageable volumes: status %(code)s",
+                        dict(project=project_name, code=status))
+            return []
+        if status != httpstatus.OK or not isinstance(resp, dict):
+            msg = (_('Failed to list the volumes of LightOS project'
+                     ' %(project)s: status %(code)s response %(resp)s') %
+                   dict(project=project_name, code=status, resp=resp))
+            raise exception.VolumeBackendAPIException(message=msg)
+        return resp.get('volumes') or []
+
+    @staticmethod
+    def _cinder_ids_by_name_id(lightos_names):
+        """Map the name_id of every Cinder-owned name to its volume's id.
+
+        The bulk form of _owning_cinder_volume_id: two queries in all.
+        """
+        name_ids = {volume_utils.extract_id_from_volume_name(name or '')
+                    for name in lightos_names} - {None}
+        if not name_ids:
+            return {}
+
+        ctxt = context.get_admin_context()
+        owners = {vol.name_id: vol.id for vol in objects.VolumeList.get_all(
+            ctxt, filters={'_name_id': list(name_ids)})}
+        owners.update((vol.id, vol.id) for vol in objects.VolumeList.get_all(
+            ctxt, filters={'id': list(name_ids)}))
+        return owners
+
+    def get_manageable_volumes(self, cinder_volumes, marker, limit, offset,
+                               sort_keys, sort_dirs):
+        """List the volumes of this backend's LightOS projects.
+
+        A volume is safe to manage when manage_existing would accept it.
+        Manage it with a volume type whose lightos:project_name is the
+        project in its extra_info.
+        """
+        named = self._manageable_project_names()
+        found = [(project_name, lightos_vol)
+                 for project_name in sorted(
+                     named | {LIGHTOS_DEFAULT_PROJECT_NAME})
+                 for lightos_vol in self._list_lightos_volumes(project_name)]
+        owners = self._cinder_ids_by_name_id(
+            lightos_vol.get('name') for _p, lightos_vol in found)
+
+        entries = []
+        for project_name, lightos_vol in found:
+            lightos_name = lightos_vol.get('name')
+            reason, size = self._unmanageable_reason(lightos_vol)
+            cinder_id = owners.get(
+                volume_utils.extract_id_from_volume_name(lightos_name or ''))
+            if cinder_id:
+                reason = _('Already managed.')
+            entries.append({
+                'reference': {'source-name': lightos_name},
+                'size': int(math.ceil(size / units.Gi)),
+                'safe_to_manage': reason is None,
+                'reason_not_safe': reason,
+                'cinder_id': cinder_id,
+                'extra_info': _('LightOS project: %(project)s, UUID:'
+                                ' %(uuid)s') %
+                dict(project=project_name, uuid=lightos_vol.get('UUID')),
+            })
+        return volume_utils.paginate_entries_list(entries, marker, limit,
+                                                  offset, sort_keys,
+                                                  sort_dirs)
 
     def unmanage(self, volume):
         """Stop managing a volume, leaving it on the cluster as it is."""

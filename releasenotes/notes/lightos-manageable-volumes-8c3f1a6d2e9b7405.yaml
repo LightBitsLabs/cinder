@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    LightOS driver: added support for listing manageable volumes. The
+    volumes of the ``default`` project and of every project named by a
+    volume type that can land on the backend are listed, each marked safe
+    to manage when ``manage_existing`` would accept it.
