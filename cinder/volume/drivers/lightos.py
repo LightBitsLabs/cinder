@@ -186,7 +186,7 @@ class LightOSConnection(object):
 
             # ICM only: one of the clusters it fronts
             'get_icm_cluster': ('GET',
-                                '/api/v2/getCluster/%s' %
+                                '/api/v2/clusterinfo?clusterId=%s' %
                                 kwargs.get("cluster_id"), {}),
 
             # node operations
@@ -1536,7 +1536,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             cmd='get_icm_cluster', timeout=self.logical_op_timeout,
             cluster_id=cluster_id)
         if (status_code != httpstatus.OK or not isinstance(cluster, dict) or
-                not cluster.get('subsystemNqn') or
+                not cluster.get('subsystemNQN') or
                 not cluster.get('discoveryEndpoints')):
             LOG.warning('LIGHTOS: ICM did not give the connection details of'
                         ' cluster %s, code: %s', cluster_id, status_code)
@@ -1591,7 +1591,7 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         return ({'lightos_nodes': lightos_targets,
                  'uuid': lightos_uuid,
-                 'subsysnqn': cluster['subsystemNqn']},
+                 'subsysnqn': cluster['subsystemNQN']},
                 cluster_id)
 
     def _record_icm_cluster(self, project_name, volume, cluster_id):
