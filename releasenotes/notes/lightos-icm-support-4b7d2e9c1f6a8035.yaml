@@ -16,8 +16,9 @@ upgrade:
     LightOS driver: at startup the driver now calls ``GET /api/v2/version``
     on the address in ``lightos_api_address`` to tell a cluster from an ICM
     service, and the backend does not initialize until that call is
-    answered. No configuration change is needed for an existing backend
-    that points at a cluster.
+    answered. A cluster from before that call, which answers it with 404,
+    is taken for a cluster. No configuration change is needed for an
+    existing backend that points at a cluster.
   - |
     LightOS driver: a volume created behind ICM records the cluster that
     holds it as a third field of its ``provider_id``. Volumes of a backend
