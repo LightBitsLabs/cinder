@@ -16,27 +16,33 @@
 
 import http.client as httpstatus
 import json
+import math
 import random
 import time
 from typing import Dict
+from urllib.parse import quote
 from urllib.parse import urlparse
 
 
 from oslo_config import cfg
 from oslo_log import log as logging
+from oslo_utils import excutils
 from oslo_utils import importutils
 from oslo_utils import netutils
 from oslo_utils import units
 import requests
 
 from cinder.common import constants
+from cinder import context
 from cinder import coordination
 from cinder import exception
 from cinder.i18n import _
 from cinder import interface
+from cinder import objects
 from cinder import utils
 from cinder.volume import configuration as config
 from cinder.volume import driver
+from cinder.volume import volume_utils
 
 
 LOG = logging.getLogger(__name__)
@@ -236,6 +242,17 @@ class LightOSConnection(object):
                                           'qosPolicyUUID': kwargs.get(
                                               'qos_policy'),
                                       }),
+
+            # Renaming a volume needs LightOS 3.16 or newer: older
+            # clusters do not know newName.
+            'rename_volume': ('PUT',
+                              '/api/v2/projects/%s/volumes/%s' % (
+                                  kwargs.get("project_name"),
+                                  kwargs.get("volume_uuid")),
+                              {
+                                  'UUID': kwargs.get('volume_uuid'),
+                                  'newName': kwargs.get('new_name'),
+                              }),
 
             # snapshots operations
             'create_snapshot': ('POST',
@@ -1029,6 +1046,15 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
     def delete_volume(self, volume):
         """Delete volume."""
+        if volume.get('status') == 'error_managing_deleting':
+            # A failed manage never took the LightOS volume over, so its
+            # data still belongs to whoever owned it before. Never look it
+            # up by name here: a rename that half-happened would make this
+            # delete the volume we were asked to adopt.
+            LOG.info("Volume %s failed to be managed, leaving the LightOS"
+                     " cluster untouched", volume['id'])
+            return True
+
         project_name = self._get_lightos_project_name(volume)
         try:
             lightos_uuid = self._get_lightos_uuid(project_name, volume)
@@ -1071,6 +1097,336 @@ class LightOSVolumeDriver(driver.VolumeDriver):
                  'provider_id': self._create_provider_id_string(project_name)})
 
         return volume_updates, None
+
+    def _find_existing_lightos_volume(self, project_name, existing_ref):
+        """Return the LightOS volume an existing_ref names.
+
+        source-id is the LightOS UUID, source-name the LightOS volume name.
+        Given both, they have to name the same volume.
+        """
+        source_id = existing_ref.get('source-id')
+        source_name = existing_ref.get('source-name')
+        if not (source_id or source_name):
+            raise exception.ManageExistingInvalidReference(
+                existing_ref=existing_ref,
+                reason=_('Specify the LightOS volume by source-id (its'
+                         ' UUID) or by source-name.'))
+
+        if source_id:
+            status, lightos_vol = self._get_lightos_volume(
+                project_name, timeout=self.logical_op_timeout,
+                vol_uuid=quote(source_id, safe=''))
+        else:
+            status, lightos_vol = self._get_lightos_volume(
+                project_name, timeout=self.logical_op_timeout,
+                vol_name=quote(source_name, safe=''))
+
+        if status == httpstatus.NOT_FOUND:
+            raise exception.ManageExistingInvalidReference(
+                existing_ref=existing_ref,
+                reason=_('No such volume in LightOS project %s. The'
+                         ' project is taken from the lightos:project_name'
+                         ' of the volume type.') % project_name)
+        if status != httpstatus.OK or not lightos_vol:
+            msg = (_('Failed to look up LightOS volume %(ref)s in project'
+                     ' %(project)s: status %(code)s response %(resp)s') %
+                   dict(ref=existing_ref, project=project_name, code=status,
+                        resp=lightos_vol))
+            raise exception.VolumeBackendAPIException(message=msg)
+
+        if source_name and lightos_vol.get('name') != source_name:
+            raise exception.ManageExistingInvalidReference(
+                existing_ref=existing_ref,
+                reason=_('source-id and source-name name different'
+                         ' LightOS volumes.'))
+
+        if not lightos_vol.get('UUID'):
+            msg = (_('LightOS volume %(ref)s has no UUID: %(resp)s') %
+                   dict(ref=existing_ref, resp=lightos_vol))
+            raise exception.VolumeBackendAPIException(message=msg)
+
+        return lightos_vol
+
+    @staticmethod
+    def _is_managed_backend_name(lightos_name, volume):
+        """Whether another Cinder volume already owns this LightOS name.
+
+        A migrated volume keeps the name of the volume it was migrated
+        through, so match its name_id as well as the volume id. The volume
+        being managed may own the name already: a retried manage renamed it.
+        """
+        name_id = volume_utils.extract_id_from_volume_name(lightos_name or '')
+        if not name_id or name_id == volume.name_id:
+            return False
+
+        if volume_utils.check_already_managed_volume(name_id):
+            return True
+
+        return bool(objects.VolumeList.get_all(
+            context.get_admin_context(), limit=1,
+            filters={'_name_id': name_id}))
+
+    def _check_manageable(self, volume, existing_ref, lightos_vol):
+        """Refuse a LightOS volume Cinder cannot safely take over."""
+        lightos_name = lightos_vol.get('name')
+
+        if self._is_managed_backend_name(lightos_name, volume):
+            raise exception.ManageExistingAlreadyManaged(
+                volume_ref=lightos_name)
+
+        def refuse(reason):
+            raise exception.ManageExistingInvalidReference(
+                existing_ref=existing_ref, reason=reason)
+
+        state = lightos_vol.get('state')
+        if state != 'Available':
+            refuse(_('LightOS volume %(name)s is %(state)s, it must be'
+                     ' Available.') % dict(name=lightos_name, state=state))
+
+        connected = lightos_vol.get('connectedHosts') or []
+        if connected:
+            refuse(_('LightOS volume %(name)s is connected to %(hosts)s.'
+                     ' Disconnect it first.') %
+                   dict(name=lightos_name, hosts=connected))
+
+        # Cinder only ever adds and removes the hosts it attaches. A host
+        # already on the ACL would keep its access to the volume behind
+        # Cinder's back, so the ACL has to start out empty.
+        acl = (lightos_vol.get('acl') or {}).get('values') or []
+        if acl != ['ALLOW_NONE']:
+            refuse(_('LightOS volume %(name)s has ACL %(acl)s. Set it to'
+                     ' ALLOW_NONE first.') % dict(name=lightos_name, acl=acl))
+
+        try:
+            size = int(lightos_vol.get('size'))
+        except (TypeError, ValueError):
+            size = 0
+        if size <= 0:
+            refuse(_('LightOS volume %(name)s reports an invalid size'
+                     ' %(size)s.') %
+                   dict(name=lightos_name, size=lightos_vol.get('size')))
+
+        return size
+
+    def _get_manageable_lightos_volume(self, volume, existing_ref):
+        """Look up and vet the volume to manage, touching nothing.
+
+        :returns: tuple (project_name, lightos_volume, size in bytes)
+        """
+        project_name = self._get_volume_type_project_name(volume)
+        lightos_vol = self._find_existing_lightos_volume(project_name,
+                                                         existing_ref)
+        size = self._check_manageable(volume, existing_ref, lightos_vol)
+        return project_name, lightos_vol, size
+
+    def manage_existing_get_size(self, volume, existing_ref):
+        """Return the size in GiB of the volume to manage, rounded up."""
+        _project_name, _lightos_vol, size = (
+            self._get_manageable_lightos_volume(volume, existing_ref))
+        return int(math.ceil(size / units.Gi))
+
+    def manage_existing(self, volume, existing_ref):
+        """Bring an existing LightOS volume under Cinder management.
+
+        The volume is renamed to the name Cinder gives the volume, which is
+        how the rest of the driver finds it. That needs LightOS 3.16 or
+        newer. Then, where needed, its IP ACL is closed the way Cinder
+        creates volumes, it is given the QoS policy of the volume type, and
+        it is grown to whole GiB. Data is never touched.
+        """
+        project_name = self._get_volume_type_project_name(volume)
+        lightos_vol = self._find_existing_lightos_volume(project_name,
+                                                         existing_ref)
+        return self._manage_lightos_volume(volume, existing_ref, project_name,
+                                           lightos_vol['UUID'])
+
+    @coordination.synchronized('lightos-manage-{lightos_uuid}')
+    def _manage_lightos_volume(self, volume, existing_ref, project_name,
+                               lightos_uuid):
+        # Check again under the lock, by UUID: a concurrent manage of the
+        # same volume has renamed it by now and shows up as managed.
+        _, lightos_vol, size = self._get_manageable_lightos_volume(
+            volume, {'source-id': lightos_uuid})
+        lightos_name = lightos_vol['name']
+        new_name = self._lightos_volname(volume)
+
+        # Rename first: it is the step an older cluster cannot do, and
+        # until it is done the volume is left exactly as it was found.
+        renamed = False
+        if lightos_name != new_name:
+            self._rename_lightos_volume(project_name, lightos_uuid,
+                                        lightos_name, new_name)
+            renamed = True
+
+        try:
+            self._adopt_lightos_volume(volume, project_name, lightos_vol,
+                                       size)
+        except Exception:
+            with excutils.save_and_reraise_exception():
+                if renamed:
+                    self._restore_lightos_volume_name(
+                        project_name, lightos_uuid, lightos_name)
+
+        LOG.info("Managed LightOS volume %s (UUID %s, project %s) as volume"
+                 " %s", lightos_name, lightos_uuid, project_name,
+                 volume['id'])
+        return {'provider_id': self._create_provider_id_string(
+            project_name, lightos_uuid)}
+
+    def _adopt_lightos_volume(self, volume, project_name, lightos_vol, size):
+        """Bring a volume Cinder is taking over in line with the type."""
+        lightos_uuid = lightos_vol['UUID']
+
+        # A volume created without an IP ACL is open to any IP. Close it
+        # like Cinder closes the volumes it creates. Nobody loses access:
+        # the ACL is ALLOW_NONE and no host is connected.
+        ip_acl = (lightos_vol.get('IPAcl') or {}).get('values') or []
+        if self.use_ip_acl() and ip_acl != ['ALLOW_NONE']:
+            LOG.info("Resetting IP ACL %s of LightOS volume %s to"
+                     " ALLOW_NONE", ip_acl, lightos_uuid)
+            self._reset_lightos_volume_acl(project_name, lightos_uuid)
+
+        qos_policy = None
+        if volume.get('volume_type_id'):
+            qos_policy = volume.volume_type.extra_specs.get(
+                LIGHTOS_QOS_POLICY_SPEC)
+        if qos_policy and qos_policy != lightos_vol.get('qosPolicyUUID'):
+            self._set_lightos_qos_policy(project_name, lightos_uuid,
+                                         qos_policy)
+
+        # Last, as it is the one change that cannot be undone. Cinder only
+        # knows whole GiB: grow the volume to the size Cinder records
+        # rather than let the two disagree.
+        size_gb = int(math.ceil(size / units.Gi))
+        if size != size_gb * units.Gi:
+            LOG.info("Growing LightOS volume %s from %s bytes to %s GiB",
+                     lightos_uuid, size, size_gb)
+            self._resize_lightos_volume(project_name, lightos_uuid, size_gb)
+
+    def _wait_for_volume_update(self, project_name, lightos_uuid, what):
+        state = self._wait_for_volume_available(
+            project_name, timeout=self.logical_op_timeout,
+            vol_uuid=lightos_uuid)
+        if state not in ('Available', 'Migrating'):
+            msg = (_('LightOS volume %(uuid)s project %(project)s is'
+                     ' %(state)s after %(what)s') %
+                   dict(uuid=lightos_uuid, project=project_name,
+                        state=state, what=what))
+            raise exception.VolumeBackendAPIException(message=msg)
+
+    def _reset_lightos_volume_acl(self, project_name, lightos_uuid):
+        status, resp = self.set_volume_acl(
+            project_name, lightos_uuid, ['ALLOW_NONE'], ['ALLOW_NONE'],
+            etag='')
+        if status != httpstatus.OK:
+            msg = (_('Failed to reset the ACL of LightOS volume %(uuid)s'
+                     ' project %(project)s: status %(code)s response'
+                     ' %(resp)s') %
+                   dict(uuid=lightos_uuid, project=project_name,
+                        code=status, resp=resp))
+            raise exception.VolumeBackendAPIException(message=msg)
+
+        self._wait_for_volume_update(project_name, lightos_uuid,
+                                     'resetting its ACL')
+
+    def _resize_lightos_volume(self, project_name, lightos_uuid, size_gb):
+        status, resp = self.cluster.send_cmd(
+            cmd='extend_volume',
+            project_name=project_name,
+            timeout=self.logical_op_timeout,
+            volume_uuid=lightos_uuid,
+            size='%s gib' % size_gb)
+        if status != httpstatus.OK:
+            msg = (_('Failed to grow LightOS volume %(uuid)s project'
+                     ' %(project)s to %(size)s GiB: status %(code)s'
+                     ' response %(resp)s') %
+                   dict(uuid=lightos_uuid, project=project_name,
+                        size=size_gb, code=status, resp=resp))
+            raise exception.VolumeBackendAPIException(message=msg)
+
+        self._wait_for_volume_update(project_name, lightos_uuid,
+                                     'growing it')
+
+    def _wait_for_volume_name(self, project_name, lightos_uuid, name):
+        """Wait for an asynchronous rename to land. Return the last name."""
+        current = None
+        stop = time.time() + self.logical_op_timeout
+        while True:
+            status, lightos_vol = self._get_lightos_volume(
+                project_name, timeout=self.logical_op_timeout,
+                vol_uuid=lightos_uuid)
+            if status == httpstatus.OK and lightos_vol:
+                current = lightos_vol.get('name')
+                if (current == name
+                        and lightos_vol.get('state') == 'Available'):
+                    return current
+            if time.time() >= stop:
+                return current
+            time.sleep(1)
+
+    def _rename_lightos_volume(self, project_name, lightos_uuid, old_name,
+                               new_name):
+        status, resp = self.cluster.send_cmd(
+            cmd='rename_volume',
+            project_name=project_name,
+            timeout=self.logical_op_timeout,
+            volume_uuid=lightos_uuid,
+            new_name=new_name)
+        if status != httpstatus.OK:
+            msg = (_('Failed to rename LightOS volume %(old)s to %(new)s in'
+                     ' project %(project)s: status %(code)s response'
+                     ' %(resp)s. Renaming volumes needs LightOS 3.16 or'
+                     ' newer.') %
+                   dict(old=old_name, new=new_name, project=project_name,
+                        code=status, resp=resp))
+            raise exception.VolumeBackendAPIException(message=msg)
+
+        name = self._wait_for_volume_name(project_name, lightos_uuid,
+                                          new_name)
+        if name == new_name:
+            return
+
+        # A cluster older than 3.16 accepts the request and ignores
+        # newName. Put the old name back in case the rename lands late:
+        # nothing in Cinder will point at this volume.
+        LOG.warning("Rename of LightOS volume %s (UUID %s) to %s did not"
+                    " take, its name is %s", old_name, lightos_uuid,
+                    new_name, name)
+        self._restore_lightos_volume_name(project_name, lightos_uuid,
+                                          old_name)
+        msg = (_('Failed to rename LightOS volume %(old)s to %(new)s in'
+                 ' project %(project)s. Renaming volumes needs LightOS 3.16'
+                 ' or newer.') %
+               dict(old=old_name, new=new_name, project=project_name))
+        raise exception.VolumeBackendAPIException(message=msg)
+
+    def _restore_lightos_volume_name(self, project_name, lightos_uuid,
+                                     old_name):
+        """Best effort: a failed manage leaves the volume as it found it."""
+        LOG.info("Restoring the name %s of LightOS volume %s", old_name,
+                 lightos_uuid)
+        try:
+            status, resp = self.cluster.send_cmd(
+                cmd='rename_volume',
+                project_name=project_name,
+                timeout=self.logical_op_timeout,
+                volume_uuid=lightos_uuid,
+                new_name=old_name)
+        except Exception:
+            LOG.exception("Failed to restore the name %s of LightOS volume"
+                          " %s", old_name, lightos_uuid)
+            return
+
+        if status != httpstatus.OK:
+            LOG.error("Failed to restore the name %s of LightOS volume %s:"
+                      " status %s response %s", old_name, lightos_uuid,
+                      status, resp)
+
+    def unmanage(self, volume):
+        """Stop managing a volume, leaving it on the cluster as it is."""
+        LOG.info("Unmanaged volume %s: LightOS volume %s (provider_id %s)"
+                 " stays on the cluster", volume['id'],
+                 self._lightos_volname(volume), volume.get('provider_id'))
 
     @staticmethod
     def _changed_specs(specs):

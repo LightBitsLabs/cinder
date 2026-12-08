@@ -28,6 +28,7 @@ Supported operations
 - Active active deployment support
 - Volume retype (in place for a QoS policy change, host assisted otherwise)
 - Multi Tenancy support
+- Manage and unmanage volumes (requires Lightbits 3.16 or newer)
 
 Lightbits OpenStack Driver Components
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -141,6 +142,39 @@ Retyping a volume between two volume types that differ only in
 without a data migration. A retype that changes anything else --
 project, replica count, or compression -- or that removes the policy,
 falls back to the regular host-assisted migration.
+
+Managing existing volumes
+-------------------------
+
+A volume created on the Lightbits cluster outside of Cinder can be brought
+under Cinder management. This requires Lightbits 3.16 or newer. Refer to the
+volume by its Lightbits name or UUID:
+
+.. code-block:: console
+
+   $ cinder manage --volume-type <type> <host> <lightbits volume name>
+   $ cinder manage --volume-type <type> --id-type source-id \
+       <host> <lightbits volume UUID>
+
+The driver looks the volume up in the Lightbits project named by the
+``lightos:project_name`` of the volume type, or ``default``. It refuses a
+volume that
+
+- is not ``Available``,
+- is connected to a host,
+- has an ACL other than ``ALLOW_NONE``. Hosts already on the ACL would
+  keep their access behind Cinder's back, so clear them first,
+- is already managed by Cinder.
+
+To manage the volume the driver first renames it to the name Cinder uses
+for the new volume. Then, where needed, it sets the IP ACL to
+``ALLOW_NONE`` when ``lightos_use_ipacl`` is enabled, as Cinder does for
+the volumes it creates, applies the ``lightos:qos_policy`` of the volume
+type, and grows the volume to a whole number of GiB. If any of that fails
+the old name is restored. The data is not touched.
+
+Unmanaging a volume leaves it on the cluster as it is, under the name Cinder
+gave it. Managing and unmanaging snapshots is not supported.
 
 NVNe/TCP and Asymmetric Namespace Access (ANA)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
