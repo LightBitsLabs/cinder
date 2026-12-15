@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    Lightbits driver: with a single address in ``lightos_api_address``, the
+    driver retried that address with no pause while the API service was
+    down, and logged a stack trace for every attempt. A short outage could
+    write tens of thousands of log entries. The driver now waits between
+    attempts on a single address (1 second, doubling up to 8 seconds,
+    within the operation timeout), logs one line per failed attempt, and
+    logs one error when the operation gives up. With several addresses,
+    the driver still tries each address once, with no pause.
