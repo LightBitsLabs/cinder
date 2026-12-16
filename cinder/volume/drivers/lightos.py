@@ -346,7 +346,8 @@ class LightOSConnection(object):
         stop = time.time() + timeout
         retry_delay = 1
         attempt = 0
-        while time.time() <= stop:
+        final_attempt = False
+        while final_attempt or time.time() <= stop:
             server = self.apiservers[self._cur_api_server_idx]
             host = server['api_address']
             port = server['api_port']
@@ -367,7 +368,14 @@ class LightOSConnection(object):
                 break
             if len(self.apiservers) == 1:
                 # the only API server did not answer: do not spin on it
-                time.sleep(min(retry_delay, max(stop - time.time(), 0)))
+                time_left = stop - time.time()
+                if final_attempt or time_left <= 0:
+                    break
+                # a pause that uses up the time left ends past the
+                # timeout: one more attempt follows it, so that an API
+                # server that comes back during the pause is not missed
+                final_attempt = retry_delay >= time_left
+                time.sleep(min(retry_delay, time_left))
                 retry_delay = min(retry_delay * 2, 8)
 
         LOG.error('No LightOS API server answered %(cmd)s after '
@@ -393,7 +401,10 @@ class LightOSConnection(object):
         """
         ssl_verify = self.conf.driver_ssl_cert_verify
         (method, url, body) = self._generate_lightos_cmd(cmd, **kwargs)
-        LOG.info(
+        # info for the first attempt only: a failed attempt already logs
+        # one warning, so a retry must not add a second line
+        log_invoke = LOG.info if attempt == 1 else LOG.debug
+        log_invoke(
             'Invoking %(cmd)s using %(method)s url: %(url)s \
             request.body: %(body)s ssl_verify: %(ssl_verify)s',
             {'cmd': cmd, 'method': method, 'url': url, 'body': body,
