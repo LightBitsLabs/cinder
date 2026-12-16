@@ -344,13 +344,18 @@ class LightOSConnection(object):
         """Send command to any LightOS REST API server."""
         start_idx = self._cur_api_server_idx
         stop = time.time() + timeout
-        while time.time() <= stop:
+        retry_delay = 1
+        attempt = 0
+        final_attempt = False
+        while final_attempt or time.time() <= stop:
             server = self.apiservers[self._cur_api_server_idx]
             host = server['api_address']
             port = server['api_port']
 
+            attempt += 1
             (success, status_code, data) = self.__send_cmd(
-                cmd, host, port, self.api_timeout, **kwargs)
+                cmd, host, port, self.api_timeout, attempt=attempt,
+                **kwargs)
             if success:
                 return (status_code, data)
             # go on to the next API server wrapping around as needed
@@ -361,7 +366,26 @@ class LightOSConnection(object):
             if (self._cur_api_server_idx ==
                     start_idx and len(self.apiservers) > 1):
                 break
+            if len(self.apiservers) == 1:
+                # the only API server did not answer: do not spin on it
+                time_left = stop - time.time()
+                if final_attempt or time_left <= 0:
+                    break
+                # a pause that uses up the time left ends past the
+                # timeout: one more attempt follows it, so that an API
+                # server that comes back during the pause is not missed
+                final_attempt = retry_delay >= time_left
+                time.sleep(min(retry_delay, time_left))
+                retry_delay = min(retry_delay * 2, 8)
 
+        LOG.error('No LightOS API server answered %(cmd)s after '
+                  '%(attempts)d attempt(s) in %(timeout)s seconds, '
+                  'API servers: %(servers)s',
+                  {'cmd': cmd, 'attempts': attempt, 'timeout': timeout,
+                   'servers': ', '.join(
+                       self._format_endpoint(s['api_address'],
+                                             s['api_port'])
+                       for s in self.apiservers)})
         raise exception.VolumeDriverException(
             message="Could not get a response from any API server")
 
@@ -370,14 +394,17 @@ class LightOSConnection(object):
         template = "[%s]:%s" if ip_requires_bracketing else "%s:%s"
         return template % (ip, port)
 
-    def __send_cmd(self, cmd, host, port, timeout, **kwargs):
+    def __send_cmd(self, cmd, host, port, timeout, attempt=1, **kwargs):
         """Send command to LightOS REST API server.
 
         Returns: (success = True/False, data)
         """
         ssl_verify = self.conf.driver_ssl_cert_verify
         (method, url, body) = self._generate_lightos_cmd(cmd, **kwargs)
-        LOG.info(
+        # info for the first attempt only: a failed attempt already logs
+        # one warning, so a retry must not add a second line
+        log_invoke = LOG.info if attempt == 1 else LOG.debug
+        log_invoke(
             'Invoking %(cmd)s using %(method)s url: %(url)s \
             request.body: %(body)s ssl_verify: %(ssl_verify)s',
             {'cmd': cmd, 'method': method, 'url': url, 'body': body,
@@ -405,8 +432,12 @@ class LightOSConnection(object):
                 self.pretty_print_req(prepped, timeout)
                 response = session.send(
                     prepped, timeout=timeout, verify=ssl_verify)
-        except Exception:
-            LOG.exception("REST server not responding at '%s'", api_url)
+        except Exception as e:
+            # one line per attempt: a stack trace for each retry floods the
+            # log while the API server is down
+            LOG.warning("REST server not responding at '%(url)s' "
+                        "(attempt %(attempt)d): %(err)s",
+                        {'url': api_url, 'attempt': attempt, 'err': e})
             return (False, None, None)
 
         try:

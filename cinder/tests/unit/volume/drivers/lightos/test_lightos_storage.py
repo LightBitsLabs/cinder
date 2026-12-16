@@ -26,6 +26,8 @@ from typing import Tuple
 from unittest import mock
 import uuid
 
+import requests
+
 from cinder import context
 from cinder.db import api as db
 from cinder import exception
@@ -1623,3 +1625,133 @@ class LightOSObfuscateCredentialTest(test.TestCase):
                                                    keep=keep)
             self.assertEqual('Bearer <redacted>', result)
             self.assertNotIn(secret, result)
+
+
+class _FakeClock(object):
+    """Time moves only through sleep() and the cost of each API attempt."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+        # a real sleep() never returns early; it returns a little late
+        self.oversleep = 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds + self.oversleep
+
+
+class LightOSSendCmdRetryTest(test.TestCase):
+    """send_cmd while the API service refuses connections."""
+
+    def setUp(self):
+        super(LightOSSendCmdRetryTest, self).setUp()
+        self.clock = _FakeClock()
+        self.mock_object(lightos, 'time', self.clock)
+        self.mock_log = self.mock_object(lightos, 'LOG')
+        self.attempts = []
+
+        def refuse(session, prepped, **kwargs):
+            self.attempts.append(prepped.url)
+            self.clock.now += 0.001   # a refused connection fails at once
+            raise requests.exceptions.ConnectionError(
+                '[Errno 111] Connection refused')
+        self.mock_object(requests.Session, 'send', side_effect=refuse,
+                         autospec=True)
+
+    def _connection(self, addresses):
+        configuration = mock.Mock(conf.Configuration)
+        configuration.lightos_api_address = addresses
+        configuration.lightos_api_port = 443
+        configuration.lightos_jwt = None
+        configuration.lightos_api_service_timeout = 10
+        configuration.driver_ssl_cert_verify = False
+        connection = lightos.LightOSConnection(configuration)
+        connection._cur_api_server_idx = 0
+        return connection
+
+    def _send(self, connection, timeout):
+        self.assertRaises(exception.VolumeDriverException,
+                          connection.send_cmd, 'get_volume', timeout,
+                          project_name='p', volume_uuid='u')
+
+    def test_single_api_server_backs_off_until_the_timeout(self):
+        self._send(self._connection(['10.10.10.71']), timeout=60)
+        # 1, 2, 4, then 8 s capped, never past the operation timeout
+        self.assertEqual([1, 2, 4, 8, 8, 8, 8, 8, 8],
+                         [round(s) for s in self.clock.sleeps[:9]])
+        self.assertLessEqual(max(self.clock.sleeps), 8)
+        self.assertLessEqual(self.clock.now, 1000.0 + 60 + 1)
+        # a pause follows each attempt but the last
+        self.assertEqual(len(self.clock.sleeps) + 1, len(self.attempts))
+        self.assertLess(len(self.attempts), 15)
+
+    def test_single_api_server_is_tried_after_the_last_pause(self):
+        self.clock.oversleep = 0.01
+        self._send(self._connection(['10.10.10.71']), timeout=60)
+        # the last pause uses up the time left and ends past the timeout
+        self.assertLess(self.clock.sleeps[-1], 8)
+        self.assertGreater(self.clock.now, 1000.0 + 60)
+        self.assertEqual(len(self.clock.sleeps) + 1, len(self.attempts))
+
+    def test_single_api_server_answers_during_the_last_pause(self):
+        self.clock.oversleep = 0.01
+        ok = mock.Mock(status_code=httpstatus.OK)
+        ok.json.return_value = {'UUID': 'u'}
+        # 1 + 2 + 4 s of pauses, then the last pause takes the time left
+        outcomes = [requests.exceptions.ConnectionError('refused')] * 4
+        outcomes.append(ok)
+        requests.Session.send.side_effect = outcomes
+        status, data = self._connection(['10.10.10.71']).send_cmd(
+            'get_volume', 10, project_name='p', volume_uuid='u')
+        self.assertEqual(httpstatus.OK, status)
+        self.assertEqual({'UUID': 'u'}, data)
+        self.assertEqual([1, 2, 4], self.clock.sleeps[:3])
+        self.assertEqual(4, len(self.clock.sleeps))
+        self.assertLess(self.clock.sleeps[3], 8)
+        self.mock_log.error.assert_not_called()
+
+    def test_several_api_servers_are_tried_once_without_a_pause(self):
+        addresses = ['10.10.10.71', '10.10.10.72', '10.10.10.73']
+        self._send(self._connection(addresses), timeout=60)
+        self.assertEqual(3, len(self.attempts))
+        self.assertEqual([], self.clock.sleeps)
+
+    def test_one_log_line_per_attempt_and_no_stack_trace(self):
+        self._send(self._connection(['10.10.10.71']), timeout=60)
+        self.mock_log.exception.assert_not_called()
+        self.assertEqual(len(self.attempts),
+                         self.mock_log.warning.call_count)
+        last = self.mock_log.warning.call_args[0]
+        self.assertEqual(len(self.attempts), last[1]['attempt'])
+        self.assertIn('10.10.10.71', last[1]['url'])
+        self.assertIn('Connection refused', str(last[1]['err']))
+        # one error when the operation gives up
+        self.mock_log.error.assert_called_once()
+        self.assertEqual(len(self.attempts),
+                         self.mock_log.error.call_args[0][1]['attempts'])
+
+    def test_invoke_line_is_info_for_the_first_attempt_only(self):
+        self._send(self._connection(['10.10.10.71']), timeout=60)
+        invoke_info = [c for c in self.mock_log.info.call_args_list
+                       if c[0][0].startswith('Invoking')]
+        invoke_debug = [c for c in self.mock_log.debug.call_args_list
+                        if c[0][0].startswith('Invoking')]
+        self.assertEqual(1, len(invoke_info))
+        self.assertEqual(len(self.attempts) - 1, len(invoke_debug))
+
+    def test_single_api_server_answers_after_an_outage(self):
+        ok = mock.Mock(status_code=httpstatus.OK)
+        ok.json.return_value = {'UUID': 'u'}
+        outcomes = [requests.exceptions.ConnectionError('refused')] * 3
+        outcomes.append(ok)
+        requests.Session.send.side_effect = outcomes
+        status, data = self._connection(['10.10.10.71']).send_cmd(
+            'get_volume', 60, project_name='p', volume_uuid='u')
+        self.assertEqual(httpstatus.OK, status)
+        self.assertEqual({'UUID': 'u'}, data)
+        self.assertEqual([1, 2, 4], self.clock.sleeps)
+        self.mock_log.error.assert_not_called()
