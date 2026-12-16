@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    LightOS driver: an extend that the cluster kept refusing reported
+    success once the driver stopped retrying, so Cinder recorded the new
+    size while the volume kept the old one. Such an extend now fails and
+    the volume keeps its size.
