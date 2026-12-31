@@ -14,6 +14,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import functools
 import http.client as httpstatus
 import json
 import random
@@ -192,6 +193,9 @@ class LightOSConnection(object):
             'get_icm_cluster': ('GET',
                                 '/api/v2/clusterinfo?clusterId=%s' %
                                 kwargs.get("cluster_id"), {}),
+
+            # ICM only: the clusters attached to it
+            'list_icm_clusters': ('GET', '/api/v2/clusters', {}),
 
             # node operations
             'get_node': ('GET',
@@ -1097,7 +1101,13 @@ class LightOSVolumeDriver(driver.VolumeDriver):
 
         return state
 
-    def _delete_lightos_volume(self, project_name, lightos_uuid):
+    def _delete_lightos_volume(self, project_name, lightos_uuid,
+                               confirm_not_found=None):
+        """Delete a LightOS volume, False if it could not be deleted.
+
+        confirm_not_found tells whether a NOT_FOUND answer can be trusted,
+        without it every NOT_FOUND is.
+        """
         end = time.time() + self.logical_op_timeout
         while (time.time() < end):
             status_code, resp = (
@@ -1110,6 +1120,18 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             # NOT_FOUND means it is already gone. Log it: if the address
             # was wrong, this is the only trace of a volume left behind.
             if status_code == httpstatus.NOT_FOUND:
+                if confirm_not_found:
+                    if not confirm_not_found():
+                        LOG.warning(
+                            "delete_volume: ICM cannot tell whether volume"
+                            " with UUID %s in project %s exists, keeping it",
+                            lightos_uuid, project_name)
+                        return False
+                    # ICM may have listed the cluster between its answer
+                    # and the check: only an answer given after the check
+                    # is final.
+                    confirm_not_found = None
+                    continue
                 LOG.warning(
                     "delete_volume: no LightOS volume with UUID %s in"
                     " project %s, treating it as already deleted",
@@ -1142,12 +1164,28 @@ class LightOSVolumeDriver(driver.VolumeDriver):
     def delete_volume(self, volume):
         """Delete volume."""
         project_name = self._get_lightos_project_name(volume)
+        confirm_not_found = None
+        if self.cluster.icm:
+            confirm_not_found = functools.partial(
+                self._icm_not_found_is_final,
+                self._parse_provider_cluster_id(volume.get('provider_id')))
         try:
             lightos_uuid = self._get_lightos_uuid(project_name, volume)
         except exception.VolumeNotFound:
-            return True
+            if not confirm_not_found:
+                return True
+            if not confirm_not_found():
+                msg = ('LIGHTOS: ICM cannot tell whether volume %s exists,'
+                       ' not deleting its record' % volume['id'])
+                raise exception.VolumeBackendAPIException(message=_(msg))
+            # only an answer ICM gives after the check is final
+            try:
+                lightos_uuid = self._get_lightos_uuid(project_name, volume)
+            except exception.VolumeNotFound:
+                return True
 
-        if not self._delete_lightos_volume(project_name, lightos_uuid):
+        if not self._delete_lightos_volume(project_name, lightos_uuid,
+                                           confirm_not_found):
             msg = ('Failed to delete LightOS volume with UUID'
                    ' %(uuid)s project %(project_name)s' % (
                        dict(uuid=lightos_uuid, project_name=project_name)))
@@ -1513,6 +1551,40 @@ class LightOSVolumeDriver(driver.VolumeDriver):
             return None
 
         return data.get('clusterId') or None
+
+    def _icm_lists_cluster(self, cluster_id):
+        """Whether ICM has listed a cluster since its start."""
+        status_code, _data = self.cluster.send_cmd(
+            cmd='get_icm_cluster', timeout=self.logical_op_timeout,
+            cluster_id=cluster_id)
+
+        return status_code == httpstatus.OK
+
+    def _icm_lists_every_cluster(self):
+        """Whether ICM has listed every cluster attached to it."""
+        status_code, data = self.cluster.send_cmd(
+            cmd='list_icm_clusters', timeout=self.logical_op_timeout)
+        clusters = data.get('clusters') if isinstance(data, dict) else None
+        if status_code != httpstatus.OK or not clusters:
+            return False
+        cluster_ids = [cluster.get('id') if isinstance(cluster, dict)
+                       else None for cluster in clusters]
+
+        return all(cluster_id and self._icm_lists_cluster(cluster_id)
+                   for cluster_id in cluster_ids)
+
+    def _icm_not_found_is_final(self, cluster_id):
+        """Whether a NOT_FOUND from ICM means the volume does not exist.
+
+        ICM answers NOT_FOUND for a volume of a cluster it has not listed
+        since its start, the same as for a volume that does not exist. Only
+        once it lists the cluster of the volume, or every cluster when none
+        is recorded for the volume, does NOT_FOUND tell the volume is gone.
+        """
+        if cluster_id:
+            return self._icm_lists_cluster(cluster_id)
+
+        return self._icm_lists_every_cluster()
 
     @staticmethod
     def _parse_discovery_endpoint(endpoint):

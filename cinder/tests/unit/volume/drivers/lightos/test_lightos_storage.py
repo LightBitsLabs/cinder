@@ -445,18 +445,26 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                           self.driver.do_setup, None)
 
     def _behind_icm(self, placement=None, clusters=None,
-                    cluster_status=httpstatus.OK, create_names_cluster=True):
+                    cluster_status=httpstatus.OK, create_names_cluster=True,
+                    unlisted=None):
         """Make the fake API answer as an ICM service.
 
         placement maps a LightOS volume UUID to the id of the cluster that
         holds it, a volume that is not in it is on FAKE_ICM_CLUSTER.
         clusters maps a cluster id to what ICM answers for that cluster.
+        unlisted holds the ids of the clusters ICM has not listed since its
+        start: it answers 503 for such a cluster and 404 for its volumes.
         """
         cluster_send_cmd = self.driver.cluster.send_cmd
         placement = {} if placement is None else placement
         clusters = {} if clusters is None else clusters
         clusters.setdefault(FAKE_ICM_CLUSTER['UUID'], FAKE_ICM_CLUSTER)
+        unlisted = set() if unlisted is None else unlisted
         self.icm_calls = []
+
+        def on_unlisted_cluster(lightos_uuid):
+            return placement.get(lightos_uuid,
+                                 FAKE_ICM_CLUSTER['UUID']) in unlisted
 
         def send_cmd_mock(cmd, timeout, **kwargs):
             self.icm_calls.append(cmd)
@@ -465,12 +473,24 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
             if cmd in ("get_cluster_info", "get_nodes", "get_node"):
                 raise RuntimeError(
                     f"'{cmd}' must not be called when the API is ICM")
+            if cmd == "list_icm_clusters":
+                return (httpstatus.OK,
+                        {'clusters': [{'id': cid} for cid in clusters]})
             if cmd == "get_icm_cluster":
                 if cluster_status != httpstatus.OK:
                     return (cluster_status, None)
                 if kwargs["cluster_id"] not in clusters:
                     return (httpstatus.NOT_FOUND, None)
+                if kwargs["cluster_id"] in unlisted:
+                    return (httpstatus.SERVICE_UNAVAILABLE,
+                            {'message': 'has not yet reported'})
                 return (httpstatus.OK, dict(clusters[kwargs["cluster_id"]]))
+            if on_unlisted_cluster(kwargs.get("volume_uuid")):
+                return (httpstatus.NOT_FOUND, None)
+            if cmd == "get_volume_by_name":
+                status, data = cluster_send_cmd(cmd, timeout, **kwargs)
+                if data and on_unlisted_cluster(data['UUID']):
+                    return (httpstatus.NOT_FOUND, None)
             status, data = cluster_send_cmd(cmd, timeout, **kwargs)
             names_cluster = cmd in ("get_volume", "get_volume_by_name") or (
                 cmd == "create_volume" and create_names_cluster)
@@ -488,6 +508,181 @@ class LightOSStorageVolumeDriverTest(test.TestCase):
                                           volume_type_id=vol_type.id)
         volume.update(self.driver.create_volume(volume))
         return volume
+
+    def _lightos_volumes(self):
+        project = self.db.get_project(lightos.LIGHTOS_DEFAULT_PROJECT_NAME)
+        return (project or {}).get('volumes', [])
+
+    def test_delete_volume_behind_icm_keeps_a_volume_of_an_unlisted_cluster(
+            self):
+        """A 404 for a volume of a cluster ICM has not listed is not final.
+
+        Deleting the Cinder record on it would leave the volume on the
+        cluster with no owner.
+        """
+        unlisted = set()
+        self._behind_icm(unlisted=unlisted)
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        unlisted.add(FAKE_ICM_CLUSTER['UUID'])
+        self.icm_calls.clear()
+
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.delete_volume, volume)
+        self.assertEqual(['delete_volume', 'get_icm_cluster'],
+                         self.icm_calls)
+        self.assertEqual(1, len(self._lightos_volumes()))
+
+        # once ICM lists the cluster the same delete goes through
+        unlisted.clear()
+        self.driver.delete_volume(volume)
+        self.assertEqual([], self._lightos_volumes())
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_of_a_volume_that_is_gone(self):
+        self._behind_icm()
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        self.driver.delete_volume(volume)
+        self.icm_calls.clear()
+
+        self.driver.delete_volume(volume)
+        # the 404 is asked for again once the cluster is known to be listed
+        self.assertEqual(
+            ['delete_volume', 'get_icm_cluster', 'delete_volume'],
+            self.icm_calls[:3])
+        self.assertEqual(2, self.icm_calls.count('delete_volume'))
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_when_the_cluster_gets_listed_meanwhile(
+            self):
+        """A cluster listed after the 404 has the volume deleted."""
+        unlisted = {FAKE_ICM_CLUSTER['UUID']}
+        self._behind_icm()
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        send_cmd = self.driver.cluster.send_cmd
+
+        def listed_after_the_first_delete(cmd, timeout, **kwargs):
+            if cmd == 'delete_volume' and unlisted:
+                unlisted.clear()
+                return (httpstatus.NOT_FOUND, None)
+            return send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = listed_after_the_first_delete
+        self.driver.delete_volume(volume)
+        self.assertEqual([], self._lightos_volumes())
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_fails_for_a_detached_cluster(self):
+        self._behind_icm()
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        fields = volume['provider_id'].split(' ')
+        volume.provider_id = ' '.join(fields[:2] + ['detached'])
+        self.driver.delete_volume(volume)
+
+        # the volume is gone here, on a detached cluster it may not be
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.delete_volume, volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_without_a_recorded_cluster(self):
+        """With no cluster recorded, every cluster has to be listed."""
+        unlisted = set()
+        clusters = {'other': dict(FAKE_ICM_CLUSTER, UUID='other')}
+        self._behind_icm(clusters=clusters, unlisted=unlisted)
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        fields = volume['provider_id'].split(' ')
+        volume.provider_id = ' '.join(fields[:2])
+        self.driver.delete_volume(volume)
+
+        unlisted.add('other')
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.delete_volume, volume)
+        unlisted.clear()
+        self.driver.delete_volume(volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_fails_if_the_clusters_are_not_told(
+            self):
+        self._behind_icm()
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        fields = volume['provider_id'].split(' ')
+        volume.provider_id = ' '.join(fields[:2])
+        self.driver.delete_volume(volume)
+        send_cmd = self.driver.cluster.send_cmd
+
+        for answer in ((httpstatus.FORBIDDEN, None),
+                       (httpstatus.OK, {'clusters': []}),
+                       (httpstatus.OK, {'clusters': [{'name': 'no-id'}]})):
+            def send_cmd_mock(cmd, timeout, answer=answer, **kwargs):
+                if cmd == 'list_icm_clusters':
+                    return answer
+                return send_cmd(cmd, timeout, **kwargs)
+
+            self.driver.cluster.send_cmd = send_cmd_mock
+            self.assertRaises(exception.VolumeBackendAPIException,
+                              self.driver.delete_volume, volume)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_looked_up_by_name(self):
+        """A volume with no recorded UUID is kept on an unlisted cluster."""
+        unlisted = set()
+        self._behind_icm(unlisted=unlisted)
+        self.driver.do_setup(None)
+        volume = self._create_icm_volume()
+        volume.provider_id = lightos.LIGHTOS_DEFAULT_PROJECT_NAME
+        unlisted.add(FAKE_ICM_CLUSTER['UUID'])
+
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver.delete_volume, volume)
+        self.assertEqual(1, len(self._lightos_volumes()))
+
+        unlisted.clear()
+        self.driver.delete_volume(volume)
+        self.assertEqual([], self._lightos_volumes())
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_behind_icm_that_was_never_created(self):
+        """A failed create leaves a record that can still be deleted."""
+        self._behind_icm()
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='my_vol_type')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        self.icm_calls.clear()
+
+        self.driver.delete_volume(volume)
+        self.assertEqual(
+            ['get_volume_by_name', 'list_icm_clusters', 'get_icm_cluster',
+             'get_volume_by_name'], self.icm_calls)
+        db.volume_destroy(self.ctxt, volume.id)
+
+    def test_delete_volume_of_a_cluster_trusts_not_found(self):
+        self.driver.do_setup(None)
+        vol_type = test_utils.create_volume_type(self.ctxt, self,
+                                                 name='my_vol_type')
+        volume = test_utils.create_volume(self.ctxt, size=4,
+                                          volume_type_id=vol_type.id)
+        volume.update(self.driver.create_volume(volume))
+        self.driver.delete_volume(volume)
+        send_cmd = self.driver.cluster.send_cmd
+        calls = []
+
+        def send_cmd_mock(cmd, timeout, **kwargs):
+            calls.append(cmd)
+            return send_cmd(cmd, timeout, **kwargs)
+
+        self.driver.cluster.send_cmd = send_cmd_mock
+        self.driver.delete_volume(volume)
+        self.assertEqual(1, calls.count('delete_volume'))
+        self.assertNotIn('get_icm_cluster', calls)
+        self.assertNotIn('list_icm_clusters', calls)
+        db.volume_destroy(self.ctxt, volume.id)
 
     def test_setup_behind_icm(self):
         self._behind_icm()
